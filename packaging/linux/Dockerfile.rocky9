@@ -1,0 +1,65 @@
+# Builder image for the LiveU Player Rocky Linux 9 .rpm (arch-agnostic: x86_64 or aarch64).
+# Qt6 comes from AppStream/EPEL. FFmpeg is NOT in the Rocky repos, so it is built here from a release
+# tarball (GPL, shared, libsrt + librist + libvpx/dav1d when available) into /opt/ffmpeg; the RPM bundles those
+# .so files into /opt/liveu-player/lib (RPATH $ORIGIN/../lib).
+FROM rockylinux:9
+ARG FFMPEG_VERSION=7.1.1
+ARG LIBRIST_VERSION=0.2.10
+ARG LIBEBUR128_VERSION=1.2.6
+
+RUN dnf -y install dnf-plugins-core epel-release && dnf config-manager --set-enabled crb \
+ && dnf -y install --allowerasing \
+      gcc-toolset-13-gcc gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils make cmake ninja-build pkgconf-pkg-config \
+      git rsync file which patchelf xz bzip2 tar wget curl rpm-build rpmdevtools \
+      nasm yasm meson python3-pip \
+      qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtmultimedia-devel qt6-qtbase-gui \
+      mesa-libGL-devel vulkan-headers libxkbcommon-devel \
+      json-devel gtest-devel gmock-devel \
+      srt-devel libvpx-devel opus-devel lame-devel libvorbis-devel libass-devel freetype-devel zlib-devel \
+      openssl-devel \
+ && dnf -y install dav1d-devel libebur128-devel || true \
+ && dnf clean all
+
+ENV PATH=/opt/rh/gcc-toolset-13/root/usr/bin:/opt/ffmpeg/bin:$PATH \
+    PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig:/opt/ffmpeg/lib64/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig \
+    LD_LIBRARY_PATH=/opt/ffmpeg/lib:/usr/local/lib:/usr/local/lib64
+
+# librist (not in EL9 repos): build from source unless the distro already provides it
+RUN set -eux; \
+    if ! pkg-config --exists librist; then \
+      mkdir /tmp/rist && cd /tmp/rist; \
+      curl -fsSL "https://code.videolan.org/rist/librist/-/archive/v${LIBRIST_VERSION}/librist-v${LIBRIST_VERSION}.tar.gz" | tar xz --strip-components=1; \
+      meson setup build --prefix=/opt/ffmpeg --libdir=lib --buildtype=release -Dtest=false -Dbuilt_tools=false -Dstatic_analyze=false; \
+      ninja -C build install; \
+    fi; rm -rf /tmp/rist
+
+# libebur128 (EPEL may lack it): build from source into /opt/ffmpeg (shared; bundled by the RPM)
+RUN set -eux; \
+    if ! pkg-config --exists libebur128; then \
+      mkdir /tmp/eb && cd /tmp/eb; \
+      curl -fsSL "https://github.com/jiixyj/libebur128/archive/refs/tags/v${LIBEBUR128_VERSION}.tar.gz" | tar xz --strip-components=1; \
+      cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/ffmpeg -DCMAKE_INSTALL_LIBDIR=lib -DENABLE_INTERNAL_QUEUE_H=ON; \
+      cmake --build build && cmake --install build; \
+    fi; rm -rf /tmp/eb
+
+# FFmpeg ${FFMPEG_VERSION}: GPL, shared. Optional libs enabled only if pkg-config finds them.
+RUN set -eux; \
+    mkdir /tmp/ff && cd /tmp/ff; \
+    curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" | tar xJ --strip-components=1; \
+    OPT="--enable-libsrt"; \
+    for p in "librist:--enable-librist" "dav1d:--enable-libdav1d" "vpx:--enable-libvpx" "opus:--enable-libopus" "vorbis:--enable-libvorbis" "libass:--enable-libass"; do \
+      pc="${p%%:*}"; fl="${p#*:}"; pkg-config --exists "$pc" && OPT="$OPT $fl"; \
+    done; \
+    echo "FFmpeg optional flags: $OPT"; \
+    ./configure --prefix=/opt/ffmpeg --libdir=/opt/ffmpeg/lib --enable-shared --disable-static \
+      --enable-gpl --enable-version3 --enable-pic --disable-doc --disable-debug --disable-ffplay \
+      $OPT; \
+    make -j"$(nproc)"; make install; \
+    cd /; rm -rf /tmp/ff
+
+# Make every bundled lib find its siblings via $ORIGIN, and strip them
+RUN set -eux; \
+    for f in /opt/ffmpeg/lib/*.so*; do [ -L "$f" ] && continue; patchelf --set-rpath '$ORIGIN' "$f"; strip --strip-unneeded "$f" || true; done; \
+    echo /opt/ffmpeg/lib > /etc/ld.so.conf.d/ffmpeg.conf; ldconfig; \
+    ffmpeg -hide_banner -protocols 2>&1 | grep -E "^ *(srt|rist)$" || true
+WORKDIR /work

@@ -1,0 +1,14 @@
+# Builder image for the LiveU Player Ubuntu 24.04 .deb (arch-agnostic: amd64 or arm64).
+# Qt 6.4 + FFmpeg 6.1 (with libsrt + librist) come from the distro; the .deb depends on the distro runtime packages.
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake ninja-build pkg-config git ca-certificates file rsync \
+      dpkg-dev fakeroot xz-utils \
+      qt6-base-dev qt6-multimedia-dev libqt6opengl6-dev qt6-qpa-plugins \
+      libgl1-mesa-dev libvulkan-dev libxkbcommon-dev \
+      libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+      nlohmann-json3-dev libebur128-dev libgtest-dev libgmock-dev \
+      ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /work

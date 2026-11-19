@@ -1,0 +1,34 @@
+# GitLab equivalent of .github/workflows/build.yml. NOTE: the Linux scripts bind-mount the checkout into containers, so use a
+# runner with the Docker socket mounted / shell executor (plain dind with a remote daemon cannot see the checkout).
+# (macOS/Windows jobs need self-hosted runners tagged "macos" / "windows").
+stages: [package]
+
+.dind:
+  image: docker:27
+  services: [docker:27-dind]
+  variables: { DOCKER_TLS_CERTDIR: "" , DOCKER_HOST: tcp://docker:2375 }
+  before_script: [apk add --no-cache bash]
+
+deb-ubuntu24:
+  extends: .dind
+  stage: package
+  script: [packaging/linux/build-deb.sh, packaging/linux/test-install.sh deb]
+  artifacts: { paths: [out/*.deb], expire_in: 30 days }
+
+rpm-rocky9:
+  extends: .dind
+  stage: package
+  script: [packaging/linux/build-rpm.sh, packaging/linux/test-install.sh rpm]
+  artifacts: { paths: [out/*.rpm], expire_in: 30 days }
+
+dmg-macos:
+  stage: package
+  tags: [macos]
+  script: [packaging/macos/build-dmg.sh]
+  artifacts: { paths: [out/*.dmg], expire_in: 30 days }
+
+installer-windows:
+  stage: package
+  tags: [windows]
+  script: [powershell -ExecutionPolicy Bypass -File packaging/windows/build.ps1]
+  artifacts: { paths: [out/LiveUPlayer-Setup-*.exe], expire_in: 30 days }

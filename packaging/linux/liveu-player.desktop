@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LiveU Player
+GenericName=Video Player and Analyzer
+Comment=Play and analyze live and file-based video (SRT, UDP, RTP, NDI, TS, MXF)
+Exec=/usr/bin/liveu-player %U
+Icon=liveu-player
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp2t;video/mp4;video/quicktime;video/x-matroska;application/mxf;x-scheme-handler/srt;
+StartupWMClass=liveu-player

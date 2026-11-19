@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 3.24)
+project(LiveUPlayer VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(LP_BUILD_GUI   "Build the Qt GUI application" ON)
+option(LP_BUILD_TESTS "Build unit tests" ON)
+set(LP_NDI_SDK_DIR "" CACHE PATH "Path to the NDI SDK (enables NDI support)")
+
+if(APPLE)
+  list(APPEND CMAKE_PREFIX_PATH /opt/homebrew/opt/qt /opt/homebrew)
+  set(ENV{PKG_CONFIG_PATH} "/opt/homebrew/opt/ffmpeg-full/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
+endif()
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
+  libavformat libavcodec libavutil libswscale libswresample)
+pkg_check_modules(EBUR128 IMPORTED_TARGET libebur128)
+find_package(nlohmann_json 3.10 REQUIRED)
+
+if(NOT EBUR128_FOUND)
+  find_path(EBUR128_INCLUDE ebur128.h)
+  find_library(EBUR128_LIB ebur128 REQUIRED)
+  add_library(lp_ebur128 INTERFACE)
+  target_include_directories(lp_ebur128 INTERFACE ${EBUR128_INCLUDE})
+  target_link_libraries(lp_ebur128 INTERFACE ${EBUR128_LIB})
+  set(LP_EBUR128_TARGET lp_ebur128)
+else()
+  set(LP_EBUR128_TARGET PkgConfig::EBUR128)
+endif()
+
+if(MSVC)
+  add_compile_options(/W4 /utf-8 /permissive-)
+  add_compile_definitions(NOMINMAX _USE_MATH_DEFINES)
+else()
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+endif()
+
+add_subdirectory(src/analysis)
+add_subdirectory(src/core)
+if(LP_BUILD_GUI)
+  add_subdirectory(src/app)
+endif()
+if(LP_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
+
+include(cmake/Packaging.cmake OPTIONAL)

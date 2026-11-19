@@ -11,5 +11,7 @@ endif()
 target_link_libraries(lpcore PUBLIC ${CMAKE_DL_LIBS})
 
 # Headless command line tool (probe / record / dump-events) - also used by integration tests.
-add_executable(liveu-cli ${CMAKE_SOURCE_DIR}/src/cli/main.cpp)
-target_link_libraries(liveu-cli PRIVATE lpcore)
+if(EXISTS ${CMAKE_SOURCE_DIR}/src/cli/main.cpp)
+  add_executable(liveu-cli ${CMAKE_SOURCE_DIR}/src/cli/main.cpp)
+  target_link_libraries(liveu-cli PRIVATE lpcore)
+endif()

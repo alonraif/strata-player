@@ -1,0 +1,18 @@
+#pragma once
+#include <QWidget>
+#include <memory>
+#include "core/Frames.h"
+
+
+class ScopesPanel : public QWidget {
+    Q_OBJECT
+public:
+    explicit ScopesPanel(QWidget* parent = nullptr);
+    ~ScopesPanel() override;
+    void updateFrame(std::shared_ptr<const lp::VideoFrame> f);
+    void clear();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> d;
+};
+

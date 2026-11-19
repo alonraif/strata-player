@@ -1,0 +1,1457 @@
+// lp::Player - input / video / audio / presenter threads. See Player.h for the contract.
+#include "Player.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include "../analysis/Scte35.h"
+#include "Ancillary.h"
+#include "FFUtil.h"
+#include "HwAccel.h"
+#include "MediaInfoBuilder.h"
+#include "Queues.h"
+#include "Recorder.h"
+#include "RtpUtil.h"
+#include "SourceUrl.h"
+
+namespace lp {
+
+using namespace detail;
+
+namespace {
+
+constexpr int kIoBufferSize = 64 * 1024;
+constexpr double kLiveMaxLatency = 1.5;     // live: catch up when more than this is queued
+constexpr double kLiveTargetLatency = 0.3;  // ... down to this
+constexpr double kLiveHardCapSec = 4.0;     // live: drop packets above this backlog
+constexpr size_t kLiveHardCapBytes = 64u * 1024 * 1024;
+constexpr size_t kFileMaxQueueBytes = 32u * 1024 * 1024;
+constexpr double kAvNoSyncThreshold = 3.0;  // larger A/V clock gaps are treated as discontinuities
+
+// System clock that can be paused and re-anchored.
+class SysClock {
+public:
+    double get() const {
+        if (!valid_) return NAN;
+        if (paused_) return pausedPts_;
+        return basePts_ + (steadyNow() - baseTime_);
+    }
+    void set(double pts) {
+        basePts_ = pts;
+        baseTime_ = steadyNow();
+        pausedPts_ = pts;
+        valid_ = true;
+    }
+    void setPaused(bool p) {
+        if (p == paused_) return;
+        if (p) pausedPts_ = get(), paused_ = true;
+        else {
+            paused_ = false;
+            if (valid_) set(pausedPts_);
+        }
+    }
+    void invalidate() { valid_ = false; }
+    bool valid() const { return valid_; }
+
+private:
+    double basePts_ = 0, baseTime_ = 0, pausedPts_ = 0;
+    bool valid_ = false, paused_ = false;
+};
+
+std::string channelShortName(AVChannel ch) {
+    switch (ch) {
+    case AV_CHAN_FRONT_LEFT: return "L";
+    case AV_CHAN_FRONT_RIGHT: return "R";
+    case AV_CHAN_FRONT_CENTER: return "C";
+    case AV_CHAN_LOW_FREQUENCY: return "LFE";
+    case AV_CHAN_SIDE_LEFT: return "Ls";
+    case AV_CHAN_SIDE_RIGHT: return "Rs";
+    case AV_CHAN_BACK_LEFT: return "Lb";
+    case AV_CHAN_BACK_RIGHT: return "Rb";
+    case AV_CHAN_BACK_CENTER: return "Cs";
+    default: break;
+    }
+    char buf[32] = {};
+    if (av_channel_name(buf, sizeof(buf), ch) < 0 || !buf[0]) return "?";
+    return buf;
+}
+
+int swsColorspace(const AVFrame* f) {
+    switch (f->colorspace) {
+    case AVCOL_SPC_BT709: return SWS_CS_ITU709;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M: return SWS_CS_ITU601;
+    case AVCOL_SPC_SMPTE240M: return SWS_CS_SMPTE240M;
+    case AVCOL_SPC_FCC: return SWS_CS_FCC;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL: return SWS_CS_BT2020;
+    default: return f->height >= 720 ? SWS_CS_ITU709 : SWS_CS_ITU601;
+    }
+}
+
+int scopeMatrix(const AVFrame* f) {
+    switch (f->colorspace) {
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL: return 2020;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M: return 601;
+    case AVCOL_SPC_BT709: return 709;
+    default: return f->height >= 720 ? 709 : 601;
+    }
+}
+
+bool isFullRange(const AVFrame* f) {
+    if (f->color_range == AVCOL_RANGE_JPEG) return true;
+    const AVPixelFormat p = (AVPixelFormat)f->format;
+    return p == AV_PIX_FMT_YUVJ420P || p == AV_PIX_FMT_YUVJ422P || p == AV_PIX_FMT_YUVJ444P || p == AV_PIX_FMT_YUVJ440P ||
+           p == AV_PIX_FMT_YUVJ411P;
+}
+
+} // namespace
+
+struct Player::Impl {
+    IPlayerListener* listener;
+    std::unique_ptr<IAudioOutput> audioOut;
+    OpenOptions opts;
+    SourceUrl src;
+
+    // lifecycle
+    std::atomic<bool> running{false};
+    std::atomic<bool> abortReq{false};
+    std::atomic<PlayerState> state{PlayerState::Idle};
+    std::atomic<bool> opening{false};
+    double openTime = 0;
+    double openDeadline = 0;
+    std::atomic<double> lastDataTime{0};
+    std::atomic<bool> live{false};
+    std::atomic<double> durationSec{NAN};
+    std::mutex stateMutex;
+
+    // input
+    AVFormatContext* fmt = nullptr;
+    AVIOContext* proto = nullptr;
+    AVIOContext* customIo = nullptr;
+    std::vector<uint8_t> rtpBuf;
+    int64_t protoPos = 0;
+    int64_t teePos = 0;
+    bool protoSeekable = false;
+    bool teeMode = false;
+    bool rtpMode = false;
+    std::atomic<bool> inputEof{false};
+
+    TsAnalyzer ts;
+    RawRecorder raw;
+    RemuxRecorder remux;
+    AudioMeter meter;
+
+    std::thread inputThread, videoThread, audioThread, presentThread;
+    PacketQueue videoQ, audioQ;
+    FrameQueue frameQ{6};
+    int videoIdx = -1, audioIdx = -1;
+    std::atomic<int> serial{0};
+    std::atomic<bool> seekReq{false};
+    std::atomic<double> seekTarget{0};
+    std::atomic<bool> paused{false};
+    std::atomic<bool> forcePresentOne{false};
+    std::atomic<bool> infoDirty{false};
+    std::atomic<bool> videoActive{false}, audioActive{false};
+    std::atomic<bool> videoDone{false}, audioDone{false};
+
+    // info
+    mutable std::mutex infoMutex;
+    MediaInfo info;
+    std::string signature;
+
+    // stats
+    mutable std::mutex statsMutex;
+    PlayerStats st;
+    double rateWindowStart = 0;
+    uint64_t rateWindowBytes = 0;
+    std::string hwName = "none";
+
+    // clocks
+    mutable std::mutex clockMutex;
+    SysClock sys;
+    double audioWrittenPts = NAN;   // pts of the end of the last sample written to the device
+    double audioWriteTime = 0;
+    std::atomic<bool> audioOutputOk{false};
+    std::atomic<double> lastPresentedPts{NAN};
+    // after a seek: audio is dropped until the first video frame so both restart together
+    std::atomic<bool> audioAlign{false};
+    std::atomic<double> videoStartPts{NAN};
+
+    Impl(IPlayerListener* l, std::unique_ptr<IAudioOutput> a) : listener(l), audioOut(std::move(a)) {
+        ts.setEventCallback([this](const AnalysisEvent& ev) {
+            if (ev.type == EventType::StreamChange) infoDirty = true;
+            AnalysisEvent e = ev;
+            if (e.wallclock == 0) e.wallclock = wallclock();
+            if (listener) listener->onEvent(e);
+        });
+        auto sink = [this](AnalysisEvent ev) { emitEvent(std::move(ev)); };
+        auto wc = [this] { return wallclock(); };
+        raw.setEventSink(sink, wc);
+        remux.setEventSink(sink, wc);
+    }
+
+    double wallclock() const { return openTime > 0 ? steadyNow() - openTime : 0; }
+
+    void emitEvent(AnalysisEvent ev) {
+        if (ev.wallclock == 0) ev.wallclock = wallclock();
+        if (listener) listener->onEvent(ev);
+    }
+    void emitSimple(EventType t, const std::string& title, double pts = NAN, nlohmann::json data = nullptr) {
+        AnalysisEvent ev;
+        ev.type = t;
+        ev.title = title;
+        ev.pts = pts;
+        ev.data = std::move(data);
+        emitEvent(std::move(ev));
+    }
+
+    void setState(PlayerState s, const std::string& msg = {}) {
+        {
+            std::lock_guard<std::mutex> lk(stateMutex);
+            if (state.load() == s && msg.empty()) return;
+            state = s;
+        }
+        if (listener) listener->onState(s, msg);
+    }
+
+    // ------------------------------------------------------------ custom AVIO (tee)
+    static int interruptCb(void* o) {
+        auto* d = static_cast<Impl*>(o);
+        if (d->abortReq.load()) return 1;
+        const double now = steadyNow();
+        if (d->opening.load() && now > d->openDeadline) return 1;
+        if (d->live.load() && !d->opening.load() && d->state.load() == PlayerState::Playing && d->lastDataTime.load() > 0 &&
+            now - d->lastDataTime.load() > 2.0)
+            d->setState(PlayerState::Buffering, "no data received");
+        return 0;
+    }
+
+    void tee(const uint8_t* p, size_t n) {
+        noteBytes(n);
+        raw.feed(p, n);
+        ts.feed(p, n, wallclock());
+    }
+
+    void noteBytes(size_t n) {
+        const double now = steadyNow();
+        lastDataTime = now;
+        if (state.load() == PlayerState::Buffering && !paused.load()) setState(PlayerState::Playing, "data resumed");
+        std::lock_guard<std::mutex> lk(statsMutex);
+        st.bytesRead += n;
+        rateWindowBytes += n;
+        if (rateWindowStart == 0) rateWindowStart = now;
+        if (now - rateWindowStart >= 1.0) {
+            st.inputBitrateBps = rateWindowBytes * 8.0 / (now - rateWindowStart);
+            rateWindowStart = now;
+            rateWindowBytes = 0;
+        }
+    }
+
+    static int readCb(void* o, uint8_t* buf, int size) {
+        auto* d = static_cast<Impl*>(o);
+        for (;;) {
+            if (d->abortReq.load()) return AVERROR_EXIT;
+            if (d->rtpMode) {
+                const int n = avio_read_partial(d->proto, d->rtpBuf.data(), (int)d->rtpBuf.size());
+                if (n < 0) return n;
+                if (n == 0) continue;
+                const RtpPayload rp = parseRtp(d->rtpBuf.data(), (size_t)n);
+                if (!rp.ok || rp.length == 0) continue;
+                const uint8_t* payload = d->rtpBuf.data() + rp.offset;
+                if (rp.payloadType != 33 && payload[0] != 0x47) continue; // not MP2T
+                const int len = (int)std::min<size_t>(rp.length, (size_t)size);
+                memcpy(buf, payload, (size_t)len);
+                d->tee(buf, (size_t)len);
+                return len;
+            }
+            const int n = avio_read_partial(d->proto, buf, size);
+            if (n < 0) return n;
+            if (n == 0) {
+                if (avio_feof(d->proto)) return AVERROR_EOF;
+                continue;
+            }
+            const int64_t pos = d->protoPos;
+            d->protoPos += n;
+            if (!d->protoSeekable) {
+                d->tee(buf, (size_t)n);
+            } else if (pos <= d->teePos && d->teePos < pos + n) {
+                const int64_t skip = d->teePos - pos;
+                d->tee(buf + skip, (size_t)(n - skip));
+                d->teePos = pos + n;
+            } else {
+                d->noteBytes(0);
+            }
+            return n;
+        }
+    }
+
+    static int64_t seekCb(void* o, int64_t offset, int whence) {
+        auto* d = static_cast<Impl*>(o);
+        if (whence == AVSEEK_SIZE) return d->protoSeekable ? avio_size(d->proto) : -1;
+        if (!d->protoSeekable || d->rtpMode) return AVERROR(ENOSYS);
+        const int64_t r = avio_seek(d->proto, offset, whence & ~AVSEEK_FORCE);
+        if (r >= 0) d->protoPos = r;
+        return r;
+    }
+
+    // ------------------------------------------------------------ open
+    std::string openErrText(int r) const {
+        if (abortReq.load()) return "aborted";
+        if (steadyNow() > openDeadline) return "timeout (no data within " + std::to_string((int)std::ceil(opts.openTimeoutSec > 0 ? opts.openTimeoutSec : 10.0)) + " s)";
+        return avErr(r);
+    }
+
+    bool openInput(std::string& err) {
+        AVDictGuard demuxOpts;
+        for (auto& [k, v] : opts.avOptions) av_dict_set(&demuxOpts.d, k.c_str(), v.c_str(), 0);
+        auto setDefault = [](AVDictionary** d, const char* k, const char* v) {
+            if (!av_dict_get(*d, k, nullptr, 0)) av_dict_set(d, k, v, 0);
+        };
+        const AVInputFormat* ifmt = nullptr;
+        AVIOInterruptCB icb{&Impl::interruptCb, this};
+
+        if (teeMode) {
+            AVDictGuard protoOpts;
+            av_dict_copy(&protoOpts.d, demuxOpts.d, 0);
+            if (src.scheme == "udp" || src.scheme == "rtp") {
+                setDefault(&protoOpts.d, "overrun_nonfatal", "1");
+                setDefault(&protoOpts.d, "buffer_size", "8388608");
+                setDefault(&protoOpts.d, "fifo_size", "100000");
+            }
+            int r = avio_open2(&proto, src.avioUrl.c_str(), AVIO_FLAG_READ, &icb, &protoOpts.d);
+            if (r < 0) {
+                err = "cannot open " + src.url + ": " + openErrText(r);
+                return false;
+            }
+            protoSeekable = !src.live && (proto->seekable & AVIO_SEEKABLE_NORMAL);
+            protoPos = 0;
+            teePos = 0;
+            if (rtpMode) rtpBuf.assign(65536, 0);
+            auto* iobuf = static_cast<unsigned char*>(av_malloc(kIoBufferSize));
+            customIo = avio_alloc_context(iobuf, kIoBufferSize, 0, this, &Impl::readCb, nullptr, &Impl::seekCb);
+            customIo->seekable = protoSeekable ? AVIO_SEEKABLE_NORMAL : 0;
+            fmt = avformat_alloc_context();
+            fmt->pb = customIo;
+            fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+            ifmt = av_find_input_format("mpegts");
+        } else {
+            fmt = avformat_alloc_context();
+        }
+        fmt->interrupt_callback = icb;
+        if (teeMode || rtpMode) {
+            setDefault(&demuxOpts.d, "scan_all_pmts", "1");
+            setDefault(&demuxOpts.d, "merge_pmt_versions", "1");
+        }
+        if (src.live) {
+            setDefault(&demuxOpts.d, "probesize", "2500000");
+            setDefault(&demuxOpts.d, "analyzeduration", "2500000");
+            // nobuffer discards everything read during stream analysis. For teed TS sources we keep
+            // those packets (captions/timecode/SCTE context from the first seconds) and let the
+            // presenter's live catch-up bound latency instead; other live protocols use nobuffer.
+            if (!teeMode) setDefault(&demuxOpts.d, "fflags", "nobuffer");
+        }
+        if (src.scheme == "rtsp" || src.scheme == "rtsps") setDefault(&demuxOpts.d, "rtsp_transport", "tcp");
+        if (src.scheme == "rtmp" || src.scheme == "rtmps") setDefault(&demuxOpts.d, "rw_timeout", "15000000");
+
+        int r = avformat_open_input(&fmt, teeMode ? nullptr : src.avioUrl.c_str(), ifmt, &demuxOpts.d);
+        if (r < 0) {
+            err = "cannot open " + src.url + ": " + openErrText(r);
+            fmt = nullptr; // freed by avformat_open_input
+            return false;
+        }
+        r = avformat_find_stream_info(fmt, nullptr);
+        if (r < 0) {
+            err = "cannot read stream info from " + src.url + ": " + openErrText(r);
+            return false;
+        }
+        if (fmt->nb_streams == 0) {
+            // some FFmpeg versions return success with no streams when the interrupt fired
+            err = "no streams found in " + src.url + (abortReq || steadyNow() > openDeadline ? ": " + openErrText(0) : std::string());
+            return false;
+        }
+        const bool isLive = src.live || (!src.isFile && fmt->duration == AV_NOPTS_VALUE);
+        live = isLive;
+        if (!isLive && fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) durationSec = fmt->duration / (double)AV_TIME_BASE;
+        return true;
+    }
+
+    void closeInput() {
+        if (fmt) avformat_close_input(&fmt);
+        if (customIo) {
+            av_freep(&customIo->buffer);
+            avio_context_free(&customIo);
+        }
+        if (proto) avio_closep(&proto);
+    }
+
+    void refreshInfo(bool notify, bool changed) {
+        MediaInfo mi = buildMediaInfo(fmt, src.url, live.load());
+        {
+            std::lock_guard<std::mutex> lk(infoMutex);
+            // keep values discovered while decoding
+            for (auto& s : mi.streams)
+                for (auto& o : info.streams)
+                    if (o.index == s.index && s.timecode.empty() && !o.timecode.empty() && o.codecName == s.codecName) s.timecode = o.timecode;
+            info = mi;
+            signature = streamSignature(fmt);
+        }
+        if (changed) emitSimple(EventType::StreamChange, "stream parameters changed", NAN, {{"streams", (int)fmt->nb_streams}});
+        if (notify && listener) listener->onInfo(mi);
+    }
+
+    // ------------------------------------------------------------ input thread
+    bool filesQueuesFull() const {
+        if (!videoActive.load() && !audioActive.load()) return false; // demux only: never wait
+        if (videoQ.bytes() + audioQ.bytes() > kFileMaxQueueBytes) return true;
+        auto enough = [](const PacketQueue& q) { return q.packets() > 25 && q.durationSec() > 1.0; };
+        const bool v = !videoActive.load() || enough(videoQ);
+        const bool a = !audioActive.load() || enough(audioQ);
+        return v && a;
+    }
+
+    std::string videoParSig, audioParSig;
+    std::string parSig(int idx) const {
+        const AVCodecParameters* cp = fmt->streams[idx]->codecpar;
+        return std::to_string(cp->codec_id) + "," + std::to_string(cp->width) + "x" + std::to_string(cp->height) + "," +
+               std::to_string(cp->format) + "," + std::to_string(cp->sample_rate) + "," + std::to_string(cp->ch_layout.nb_channels) + "," +
+               std::to_string(cp->profile) + "," + std::to_string(cp->extradata_size);
+    }
+
+    PktItem makeReconfig(int idx) {
+        PktItem it;
+        it.kind = PktItem::Reconfig;
+        it.par = avcodec_parameters_alloc();
+        avcodec_parameters_copy(it.par, fmt->streams[idx]->codecpar);
+        AVStream* s = fmt->streams[idx];
+        it.tb = s->time_base;
+        it.frameRate = s->avg_frame_rate.num > 0 ? s->avg_frame_rate : s->r_frame_rate;
+        it.startPts = tsToSec(s->start_time, s->time_base);
+        it.streamIndex = idx;
+        it.serial = serial.load();
+        return it;
+    }
+
+    void inputLoop() {
+        setState(PlayerState::Opening);
+        opening = true;
+        openDeadline = steadyNow() + (opts.openTimeoutSec > 0 ? opts.openTimeoutSec : 10.0);
+        std::string err;
+        if (!openInput(err)) {
+            opening = false;
+            closeInput();
+            if (!abortReq) {
+                emitSimple(EventType::Error, err);
+                setState(PlayerState::Error, err);
+            }
+            return;
+        }
+        opening = false;
+
+        videoIdx = opts.decodeVideo ? av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0) : -1;
+        audioIdx = opts.decodeAudio ? av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, videoIdx, nullptr, 0) : -1;
+        if (videoIdx >= 0 && (fmt->streams[videoIdx]->disposition & AV_DISPOSITION_ATTACHED_PIC)) videoIdx = -1;
+        if (videoIdx < 0) videoIdx = -1;
+        if (audioIdx < 0) audioIdx = -1;
+        refreshInfo(true, false);
+
+        if (videoIdx >= 0) videoParSig = parSig(videoIdx);
+        if (audioIdx >= 0) audioParSig = parSig(audioIdx);
+        if (videoIdx >= 0) {
+            videoActive = true;
+            videoQ.push(makeReconfig(videoIdx));
+            videoThread = std::thread([this] { videoLoop(); });
+            presentThread = std::thread([this] { presentLoop(); });
+        }
+        if (audioIdx >= 0) {
+            audioActive = true;
+            audioQ.push(makeReconfig(audioIdx));
+            audioThread = std::thread([this] { audioLoop(); });
+        }
+        setState(paused ? PlayerState::Paused : PlayerState::Playing);
+        lastDataTime = steadyNow();
+
+        AVPacket* pkt = av_packet_alloc();
+        bool eofSent = false;
+        bool waitKey = true;
+        double waitKeySince = steadyNow();
+        double lastSigCheck = steadyNow();
+        const bool isLive = live.load();
+
+        while (!abortReq) {
+            if (seekReq.exchange(false) && !isLive) doSeek(eofSent, waitKey);
+
+            if (!isLive && !eofSent) {
+                bool waited = false;
+                while (!abortReq && !seekReq && filesQueuesFull()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    waited = true;
+                }
+                if (waited) continue;
+            }
+            if (eofSent && !isLive) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+
+            const int r = av_read_frame(fmt, pkt);
+            if (r == AVERROR(EAGAIN)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            if (r < 0) {
+                if (abortReq) break;
+                const bool eof = r == AVERROR_EOF || (fmt->pb && avio_feof(fmt->pb));
+                if (!eof && isLive) {
+                    const std::string m = "input error: " + avErr(r);
+                    emitSimple(EventType::Error, m);
+                }
+                if (!eofSent) {
+                    eofSent = true;
+                    inputEof = true;
+                    PktItem e;
+                    e.kind = PktItem::Eof;
+                    e.serial = serial.load();
+                    if (videoActive) videoQ.push(std::move(e));
+                    PktItem e2;
+                    e2.kind = PktItem::Eof;
+                    e2.serial = serial.load();
+                    if (audioActive) audioQ.push(std::move(e2));
+                    if (isLive) emitSimple(EventType::Warning, eof ? "stream ended" : "stream ended (input error)");
+                    checkEnded();
+                }
+                if (isLive) {
+                    // live source finished: idle until close()
+                    while (!abortReq) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    break;
+                }
+                continue;
+            }
+
+            handlePacket(pkt, waitKey, waitKeySince);
+            av_packet_unref(pkt);
+
+            const double now = steadyNow();
+            if (infoDirty.exchange(false) || now - lastSigCheck > 1.0) {
+                lastSigCheck = now;
+                checkStreamChange();
+            }
+        }
+        av_packet_free(&pkt);
+    }
+
+    void checkStreamChange() {
+        const std::string sig = streamSignature(fmt);
+        std::string old;
+        {
+            std::lock_guard<std::mutex> lk(infoMutex);
+            old = signature;
+        }
+        if (sig == old) return;
+        refreshInfo(true, true);
+        // codec switch on the decoded streams: reopen the decoder only if its parameters changed
+        if (videoActive) {
+            const int v = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+            if (v >= 0 && (v != videoIdx || parSig(v) != videoParSig)) {
+                videoIdx = v;
+                videoParSig = parSig(v);
+                videoQ.push(makeReconfig(v));
+            }
+        }
+        if (audioActive) {
+            const int a = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, videoIdx, nullptr, 0);
+            if (a >= 0 && (a != audioIdx || parSig(a) != audioParSig)) {
+                audioIdx = a;
+                audioParSig = parSig(a);
+                audioQ.push(makeReconfig(a));
+            }
+        }
+    }
+
+    void doSeek(bool& eofSent, bool& waitKey) {
+        const double target = seekTarget.load();
+        int64_t tsv = (int64_t)(target * AV_TIME_BASE);
+        if (fmt->start_time != AV_NOPTS_VALUE) tsv += fmt->start_time;
+        if (teeMode) teePos = INT64_MAX; // suspend the tee during the seek search
+        // prefer the keyframe at/before the target; fall back to any position near it
+        int r = avformat_seek_file(fmt, -1, INT64_MIN, tsv, tsv, 0);
+        if (r < 0) r = avformat_seek_file(fmt, -1, INT64_MIN, tsv, INT64_MAX, 0);
+        if (teeMode) {
+            teePos = protoPos;
+            ts.reset();
+        }
+        if (r < 0) {
+            emitSimple(EventType::Warning, "seek failed: " + avErr(r));
+            return;
+        }
+        const int s = ++serial;
+        videoQ.clear();
+        audioQ.clear();
+        frameQ.clear();
+        PktItem f1;
+        f1.kind = PktItem::Flush;
+        f1.serial = s;
+        PktItem f2 = f1;
+        if (videoActive) videoQ.push(std::move(f1));
+        if (audioActive) audioQ.push(std::move(f2));
+        videoStartPts = NAN;
+        audioAlign = videoActive.load() && audioActive.load();
+        eofSent = false;
+        inputEof = false;
+        videoDone = false;
+        audioDone = false;
+        waitKey = true;
+        {
+            std::lock_guard<std::mutex> lk(clockMutex);
+            sys.invalidate();
+            audioWrittenPts = NAN;
+        }
+        if (paused) forcePresentOne = true;
+        if (state.load() == PlayerState::Ended) setState(PlayerState::Playing);
+    }
+
+    void handlePacket(AVPacket* pkt, bool& waitKey, double& waitKeySince) {
+        const int idx = pkt->stream_index;
+        if (idx < 0 || idx >= (int)fmt->nb_streams) return;
+        AVStream* stream = fmt->streams[idx];
+        const AVMediaType mt = stream->codecpar->codec_type;
+        if (!teeMode) noteBytes((size_t)pkt->size);
+
+        PacketStat ps;
+        ps.streamIndex = idx;
+        ps.mediaType = mt == AVMEDIA_TYPE_VIDEO ? 'v' : mt == AVMEDIA_TYPE_AUDIO ? 'a' : mt == AVMEDIA_TYPE_SUBTITLE ? 's' : 'd';
+        ps.pts = tsToSec(pkt->pts, stream->time_base);
+        ps.dts = tsToSec(pkt->dts, stream->time_base);
+        ps.wallclock = wallclock();
+        ps.size = pkt->size;
+        ps.keyframe = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        if (listener) listener->onPacket(ps);
+
+        if (remux.active()) remux.push(fmt, pkt);
+
+        if (!teeMode && stream->codecpar->codec_id == AV_CODEC_ID_SCTE_35 && pkt->size > 0) {
+            Scte35Result sr = parseScte35(pkt->data, (size_t)pkt->size);
+            AnalysisEvent ev;
+            ev.type = sr.ok ? EventType::Scte35 : EventType::Warning;
+            ev.pts = ps.pts;
+            ev.title = sr.ok ? sr.summary : "SCTE-35 parse error: " + sr.error;
+            ev.data = sr.tree;
+            emitEvent(std::move(ev));
+        }
+
+        const bool isLive = live.load();
+        if (idx == videoIdx && videoActive) {
+            if (waitKey) {
+                if (!(pkt->flags & AV_PKT_FLAG_KEY) && steadyNow() - waitKeySince < 3.0) return;
+                waitKey = false;
+            }
+            if (isLive && (videoQ.durationSec() > kLiveHardCapSec || videoQ.bytes() > kLiveHardCapBytes)) {
+                videoQ.clear();
+                waitKey = true;
+                waitKeySince = steadyNow();
+                std::lock_guard<std::mutex> lk(statsMutex);
+                st.videoFramesDropped++;
+                return;
+            }
+            PktItem it;
+            it.pkt = av_packet_alloc();
+            av_packet_ref(it.pkt, pkt);
+            it.tb = stream->time_base;
+            it.serial = serial.load();
+            it.ts = !std::isnan(ps.dts) ? ps.dts : ps.pts;
+            it.dur = pkt->duration > 0 ? pkt->duration * av_q2d(stream->time_base) : 0;
+            videoQ.push(std::move(it));
+        } else if (idx == audioIdx && audioActive) {
+            if (isLive && (audioQ.durationSec() > kLiveHardCapSec || audioQ.bytes() > kLiveHardCapBytes)) audioQ.dropOldest(kLiveTargetLatency);
+            PktItem it;
+            it.pkt = av_packet_alloc();
+            av_packet_ref(it.pkt, pkt);
+            it.tb = stream->time_base;
+            it.serial = serial.load();
+            it.ts = !std::isnan(ps.dts) ? ps.dts : ps.pts;
+            it.dur = pkt->duration > 0 ? pkt->duration * av_q2d(stream->time_base) : 0;
+            audioQ.push(std::move(it));
+        }
+    }
+
+    void checkEnded() {
+        if (!inputEof.load()) return;
+        const bool v = !videoActive.load() || videoDone.load();
+        const bool a = !audioActive.load() || audioDone.load();
+        if (v && a && state.load() != PlayerState::Ended && state.load() != PlayerState::Error)
+            setState(PlayerState::Ended, live.load() ? "stream ended" : "end of file");
+    }
+
+    // ------------------------------------------------------------ video decode thread
+    struct VideoDecoder {
+        AVCodecContext* ctx = nullptr;
+        HwSetup hw;
+        bool hwFailed = false;
+        AVRational tb{1, 90000};
+        AVRational frameRate{0, 1};
+        double startPts = NAN;
+        int streamIndex = -1;
+        SwsContext* swsRgba = nullptr;
+        SwsContext* swsScope = nullptr;
+        CaptionDecoder captions;
+        TimecodeTracker tc;
+        std::optional<HdrMetadata> lastHdr;
+        bool hdrSeen = false;
+        int lastAfd = -1;
+        uint64_t framesOut = 0;
+        int consecutiveErrors = 0;
+        AVCodecParameters* par = nullptr;
+        ~VideoDecoder() {
+            avcodec_free_context(&ctx);
+            releaseHw(hw);
+            sws_freeContext(swsRgba);
+            sws_freeContext(swsScope);
+            avcodec_parameters_free(&par);
+        }
+    };
+
+    bool openVideoDecoder(VideoDecoder& vd, bool allowHw) {
+        avcodec_free_context(&vd.ctx);
+        releaseHw(vd.hw);
+        const AVCodec* codec = avcodec_find_decoder(vd.par->codec_id);
+        if (!codec) {
+            emitSimple(EventType::Error, std::string("no decoder for ") + avcodec_get_name(vd.par->codec_id));
+            return false;
+        }
+        vd.ctx = avcodec_alloc_context3(codec);
+        avcodec_parameters_to_context(vd.ctx, vd.par);
+        vd.ctx->pkt_timebase = vd.tb;
+        vd.ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+        vd.ctx->thread_count = 0;
+        // frame threading adds (threads x frame) of decode latency, which a live source can't absorb
+        if (live.load()) vd.ctx->thread_type = FF_THREAD_SLICE;
+        bool hw = false;
+        if (allowHw && opts.hwaccel && !vd.hwFailed) hw = setupHwDecoder(codec, vd.ctx, vd.hw);
+        int r = avcodec_open2(vd.ctx, codec, nullptr);
+        if (r < 0 && hw) {
+            avcodec_free_context(&vd.ctx);
+            releaseHw(vd.hw);
+            vd.hwFailed = true;
+            return openVideoDecoder(vd, false);
+        }
+        if (r < 0) {
+            emitSimple(EventType::Error, "cannot open video decoder: " + avErr(r));
+            avcodec_free_context(&vd.ctx);
+            return false;
+        }
+        vd.consecutiveErrors = 0;
+        vd.framesOut = 0;
+        return true;
+    }
+
+    void configureTimecode(VideoDecoder& vd) {
+        std::string tag;
+        {
+            std::lock_guard<std::mutex> lk(infoMutex);
+            for (auto& s : info.streams)
+                if (s.index == vd.streamIndex) tag = s.timecode;
+        }
+        vd.tc.configure(vd.frameRate, tag, vd.startPts);
+    }
+
+    void videoLoop() {
+        VideoDecoder vd;
+        AVFrame* frame = av_frame_alloc();
+        int mySerial = serial.load();
+        while (!abortReq) {
+            PktItem it;
+            if (!videoQ.pop(it, 50)) continue;
+            if (it.kind == PktItem::Reconfig) {
+                avcodec_parameters_free(&vd.par);
+                vd.par = it.par;
+                it.par = nullptr;
+                vd.tb = it.tb;
+                vd.frameRate = it.frameRate;
+                vd.startPts = it.startPts;
+                vd.streamIndex = it.streamIndex;
+                vd.hwFailed = false;
+                openVideoDecoder(vd, true);
+                configureTimecode(vd);
+                vd.captions.reset();
+                it.release();
+                continue;
+            }
+            if (it.kind == PktItem::Flush) {
+                mySerial = it.serial;
+                if (vd.ctx) avcodec_flush_buffers(vd.ctx);
+                vd.captions.reset();
+                vd.tc.reset();
+                frameQ.clear();
+                it.release();
+                continue;
+            }
+            if (it.serial != serial.load()) {
+                it.release();
+                continue;
+            }
+            mySerial = it.serial;
+            if (!vd.ctx) {
+                if (it.kind == PktItem::Eof) {
+                    videoDone = true;
+                    checkEnded();
+                }
+                it.release();
+                continue;
+            }
+            int r;
+            if (it.kind == PktItem::Eof) r = avcodec_send_packet(vd.ctx, nullptr);
+            else {
+                it.pkt->opaque = (void*)(intptr_t)it.pkt->size;
+                r = avcodec_send_packet(vd.ctx, it.pkt);
+            }
+            if (r < 0 && r != AVERROR(EAGAIN) && r != AVERROR_EOF) noteDecodeError(vd);
+            while (!abortReq) {
+                r = avcodec_receive_frame(vd.ctx, frame);
+                if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
+                if (r < 0) {
+                    noteDecodeError(vd);
+                    break;
+                }
+                vd.consecutiveErrors = 0;
+                vd.framesOut++;
+                auto vf = processVideoFrame(vd, frame);
+                av_frame_unref(frame);
+                if (!vf) continue;
+                {
+                    std::lock_guard<std::mutex> lk(statsMutex);
+                    st.videoFramesDecoded++;
+                }
+                if (std::isnan(videoStartPts.load()) && serial.load() == mySerial) videoStartPts = vf->pts;
+                FrameItem fi;
+                fi.frame = std::move(vf);
+                fi.serial = mySerial;
+                fi.duration = frameDuration(vd);
+                frameQ.push(std::move(fi), [&] { return abortReq.load() || serial.load() != mySerial; });
+            }
+            if (it.kind == PktItem::Eof) {
+                audioAlign = false;
+                FrameItem fi;
+                fi.eof = true;
+                fi.serial = mySerial;
+                frameQ.push(std::move(fi), [&] { return abortReq.load() || serial.load() != mySerial; });
+                avcodec_flush_buffers(vd.ctx);
+            }
+            it.release();
+        }
+        av_frame_free(&frame);
+    }
+
+    double frameDuration(const VideoDecoder& vd) const {
+        if (vd.frameRate.num > 0 && vd.frameRate.den > 0) return 1.0 / av_q2d(vd.frameRate);
+        return 1.0 / 25;
+    }
+
+    void noteDecodeError(VideoDecoder& vd) {
+        {
+            std::lock_guard<std::mutex> lk(statsMutex);
+            st.decodeErrors++;
+        }
+        vd.consecutiveErrors++;
+        if (vd.hw.device && vd.framesOut == 0 && vd.consecutiveErrors >= 5) {
+            emitSimple(EventType::Warning, "hardware decoding failed, falling back to software");
+            vd.hwFailed = true;
+            openVideoDecoder(vd, false);
+        }
+    }
+
+    std::shared_ptr<VideoFrame> processVideoFrame(VideoDecoder& vd, AVFrame* frame) {
+        AVFrame* srcFrame = frame;
+        AVFrame* swFrame = nullptr;
+        const bool hwFrame = frame->hw_frames_ctx != nullptr;
+        if (hwFrame) {
+            swFrame = av_frame_alloc();
+            if (av_hwframe_transfer_data(swFrame, frame, 0) < 0) {
+                av_frame_free(&swFrame);
+                std::lock_guard<std::mutex> lk(statsMutex);
+                st.decodeErrors++;
+                return nullptr;
+            }
+            av_frame_copy_props(swFrame, frame);
+            srcFrame = swFrame;
+        }
+        {
+            std::lock_guard<std::mutex> lk(statsMutex);
+            hwName = hwFrame ? vd.hw.name : "none";
+        }
+        auto vf = std::make_shared<VideoFrame>();
+        vf->pts = tsToSec(frame->best_effort_timestamp, vd.tb);
+        vf->width = srcFrame->width;
+        vf->height = srcFrame->height;
+        vf->codedWidth = vd.ctx->coded_width;
+        vf->codedHeight = vd.ctx->coded_height;
+        vf->pictType = av_get_picture_type_char(frame->pict_type);
+        vf->keyframe = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
+        vf->interlaced = (frame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
+        vf->topFieldFirst = (frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0;
+        vf->packetSize = (int64_t)(intptr_t)frame->opaque;
+        vf->hwDecoded = hwFrame;
+        const char* pfn = av_get_pix_fmt_name(hwFrame ? vd.ctx->sw_pix_fmt : (AVPixelFormat)frame->format);
+        vf->pixFmt = pfn ? pfn : "";
+
+        // --- ancillary
+        if (const AVFrameSideData* sd = av_frame_get_side_data(frame, AV_FRAME_DATA_A53_CC)) {
+            if (vd.captions.feed(sd->data, (size_t)sd->size, vf->pts)) {
+                const std::string& t = vd.captions.text();
+                emitSimple(EventType::Caption, t.empty() ? "caption cleared" : "CC1: " + t, vf->pts, {{"channel", "CC1"}, {"text", t}});
+            }
+        }
+        vf->captionText = vd.captions.text();
+
+        const TimecodeTracker::Result tr = vd.tc.update(frame, vf->pts);
+        vf->timecode = tr.timecode;
+        if (tr.first) {
+            emitSimple(EventType::Timecode, "first timecode " + tr.timecode + " (" + tr.source + ")", vf->pts,
+                       {{"timecode", tr.timecode}, {"source", tr.source}});
+            std::lock_guard<std::mutex> lk(infoMutex);
+            for (auto& s : info.streams)
+                if (s.index == vd.streamIndex && s.timecode.empty()) s.timecode = tr.timecode;
+        }
+        if (tr.discontinuity)
+            emitSimple(EventType::Timecode, "timecode discontinuity " + tr.expected + " -> " + tr.timecode, vf->pts,
+                       {{"timecode", tr.timecode}, {"expected", tr.expected}, {"source", tr.source}});
+
+        vf->hdr = extractHdr(frame, vd.par);
+        if (vf->hdr && (!vd.hdrSeen || !hdrEqual(vf->hdr, vd.lastHdr))) {
+            std::string what = vf->hdr->dolbyVision ? "Dolby Vision" : vf->hdr->hdr10Plus ? "HDR10+" : "HDR10";
+            emitSimple(EventType::Hdr, (vd.hdrSeen ? "HDR metadata changed (" : "HDR metadata (") + what + ")", vf->pts, hdrToJson(*vf->hdr));
+            if (vf->hdr->hdr10Plus) {
+                std::lock_guard<std::mutex> lk(infoMutex);
+                for (auto& s : info.streams)
+                    if (s.index == vd.streamIndex && s.hdrFormat == "HDR10") s.hdrFormat = "HDR10+";
+            }
+        }
+        if (vf->hdr) {
+            vd.hdrSeen = true;
+            vd.lastHdr = vf->hdr;
+        }
+        const int afd = extractAfd(frame);
+        if (afd >= 0 && afd != vd.lastAfd) {
+            emitSimple(EventType::Afd, "AFD " + std::to_string(afd), vf->pts, {{"afd", afd}, {"previous", vd.lastAfd}});
+            vd.lastAfd = afd;
+        }
+        vf->afd = vd.lastAfd;
+
+        // --- pixel conversion
+        const AVPixelFormat sfmt = (AVPixelFormat)srcFrame->format;
+        const int w = srcFrame->width, h = srcFrame->height;
+        if (w > 0 && h > 0) {
+            const int* srcCoef = sws_getCoefficients(swsColorspace(srcFrame));
+            const int srcRange = isFullRange(srcFrame) ? 1 : 0;
+            if (opts.convertRgba) {
+                vd.swsRgba = sws_getCachedContext(vd.swsRgba, w, h, sfmt, w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+                if (vd.swsRgba) {
+                    sws_setColorspaceDetails(vd.swsRgba, srcCoef, srcRange, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+                    vf->rgba.resize((size_t)w * h * 4);
+                    uint8_t* dst[4] = {vf->rgba.data(), nullptr, nullptr, nullptr};
+                    int dstStride[4] = {w * 4, 0, 0, 0};
+                    sws_scale(vd.swsRgba, srcFrame->data, srcFrame->linesize, 0, h, dst, dstStride);
+                }
+            }
+            int sw = std::min(640, w);
+            int sh = std::max(2, (int)std::lround((double)h * sw / w));
+            sw &= ~1;
+            sh &= ~1;
+            vd.swsScope = sws_getCachedContext(vd.swsScope, w, h, sfmt, sw, sh, AV_PIX_FMT_YUV444P, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (vd.swsScope && sw > 0 && sh > 0) {
+                sws_setColorspaceDetails(vd.swsScope, srcCoef, srcRange, srcCoef, srcRange, 0, 1 << 16, 1 << 16);
+                auto img = std::make_shared<YuvImage>();
+                img->width = sw;
+                img->height = sh;
+                img->y.resize((size_t)sw * sh);
+                img->u.resize((size_t)sw * sh);
+                img->v.resize((size_t)sw * sh);
+                img->fullRange = srcRange == 1;
+                img->matrix = scopeMatrix(srcFrame);
+                uint8_t* dst[4] = {img->y.data(), img->u.data(), img->v.data(), nullptr};
+                int dstStride[4] = {sw, sw, sw, 0};
+                sws_scale(vd.swsScope, srcFrame->data, srcFrame->linesize, 0, h, dst, dstStride);
+                vf->scope = std::move(img);
+            }
+        }
+        if (swFrame) av_frame_free(&swFrame);
+        return vf;
+    }
+
+    // ------------------------------------------------------------ presenter thread
+    // Master clock: audio clock while audio plays, else the system clock.
+    double masterClock(bool& audioMaster) {
+        std::lock_guard<std::mutex> lk(clockMutex);
+        audioMaster = false;
+        const double now = steadyNow();
+        if (audioOutputOk.load() && opts.realtime && !std::isnan(audioWrittenPts) && (paused.load() || now - audioWriteTime < 0.5)) {
+            const double a = audioWrittenPts - audioOut->buffered();
+            audioMaster = true;
+            sys.set(a);
+            if (paused.load()) sys.setPaused(true);
+            return a;
+        }
+        return sys.get();
+    }
+
+    void presentLoop() {
+        int curSerial = serial.load();
+        double frameDur = 0.04;
+        while (!abortReq) {
+            if (paused.load() && !forcePresentOne.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            FrameItem fi;
+            if (!frameQ.peek(fi, 20)) continue;
+            if (fi.serial != serial.load()) {
+                frameQ.popFront();
+                continue;
+            }
+            if (fi.serial != curSerial) curSerial = fi.serial;
+            if (fi.eof) {
+                frameQ.popFront();
+                videoDone = true;
+                checkEnded();
+                continue;
+            }
+            if (fi.duration > 0) frameDur = fi.duration;
+            const double pts = fi.frame->pts;
+            if (forcePresentOne.exchange(false) || !opts.realtime || std::isnan(pts)) {
+                frameQ.popFront();
+                present(fi.frame, 0);
+                continue;
+            }
+            bool audioMaster = false;
+            double clk = masterClock(audioMaster);
+            if (std::isnan(clk)) {
+                std::lock_guard<std::mutex> lk(clockMutex);
+                sys.set(pts);
+                clk = pts;
+            }
+            double diff = pts - clk;
+            if (std::getenv("LP_DEBUG_SYNC")) {
+                static double lastLog = 0;
+                if (steadyNow() - lastLog > 0.25) {
+                    lastLog = steadyNow();
+                    fprintf(stderr, "[sync] pts=%.3f clk=%.3f diff=%.3f audioMaster=%d vq=%.2f fq=%zu aq=%.2f\n", pts, clk, diff, (int)audioMaster,
+                            videoQ.durationSec(), frameQ.size(), audioQ.durationSec());
+                }
+            }
+            if (std::fabs(diff) > kAvNoSyncThreshold) {
+                // timestamp discontinuity (or A/V far apart): re-anchor instead of stalling / dropping all
+                if (!audioMaster) {
+                    std::lock_guard<std::mutex> lk(clockMutex);
+                    sys.set(pts);
+                }
+                frameQ.popFront();
+                present(fi.frame, diff);
+                continue;
+            }
+            // live latency control (system clock master; the audio thread handles audio master)
+            if (live.load() && !audioMaster) {
+                const double backlog = videoQ.durationSec() + frameQ.spanSec();
+                if (backlog > kLiveMaxLatency) {
+                    std::lock_guard<std::mutex> lk(clockMutex);
+                    sys.set(sys.get() + (backlog - kLiveTargetLatency));
+                    continue;
+                }
+            }
+            if (diff > 0.002) {
+                std::this_thread::sleep_for(std::chrono::microseconds((int64_t)(std::min(diff, 0.01) * 1e6)));
+                continue;
+            }
+            if (diff < -frameDur && frameQ.size() > 1) {
+                frameQ.popFront();
+                std::lock_guard<std::mutex> lk(statsMutex);
+                st.videoFramesDropped++;
+                continue;
+            }
+            frameQ.popFront();
+            present(fi.frame, diff);
+        }
+    }
+
+    void present(const std::shared_ptr<VideoFrame>& f, double diff) {
+        lastPresentedPts = f->pts;
+        {
+            std::lock_guard<std::mutex> lk(statsMutex);
+            st.videoFramesPresented++;
+            st.avSyncMs = diff * 1000.0;
+        }
+        if (listener) listener->onVideoFrame(f);
+    }
+
+    // ------------------------------------------------------------ audio thread
+    struct AudioDecoder {
+        AVCodecContext* ctx = nullptr;
+        SwrContext* swr = nullptr;
+        AVRational tb{1, 90000};
+        int inRate = 0, inFmt = -1;
+        AVChannelLayout inLayout{};
+        int outChannels = 0;
+        std::vector<std::string> names;
+        std::vector<float> buf;
+        ~AudioDecoder() {
+            avcodec_free_context(&ctx);
+            swr_free(&swr);
+            av_channel_layout_uninit(&inLayout);
+        }
+    };
+
+    bool configureResampler(AudioDecoder& ad, const AVFrame* f) {
+        swr_free(&ad.swr);
+        av_channel_layout_uninit(&ad.inLayout);
+        AVChannelLayout in{};
+        if (f->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC || f->ch_layout.nb_channels <= 0)
+            av_channel_layout_default(&in, f->ch_layout.nb_channels > 0 ? f->ch_layout.nb_channels : 2);
+        else
+            av_channel_layout_copy(&in, &f->ch_layout);
+        AVChannelLayout out{};
+        av_channel_layout_copy(&out, &in);
+        int r = swr_alloc_set_opts2(&ad.swr, &out, AV_SAMPLE_FMT_FLT, f->sample_rate, &in, (AVSampleFormat)f->format, f->sample_rate, 0, nullptr);
+        if (r >= 0) r = swr_init(ad.swr);
+        ad.names.clear();
+        for (int i = 0; i < out.nb_channels; ++i) ad.names.push_back(channelShortName(av_channel_layout_channel_from_index(&out, (unsigned)i)));
+        ad.outChannels = out.nb_channels;
+        av_channel_layout_copy(&ad.inLayout, &f->ch_layout);
+        ad.inRate = f->sample_rate;
+        ad.inFmt = f->format;
+        av_channel_layout_uninit(&in);
+        av_channel_layout_uninit(&out);
+        if (r < 0) {
+            swr_free(&ad.swr);
+            emitSimple(EventType::Error, "cannot configure audio resampler: " + avErr(r));
+            return false;
+        }
+        meter.configure(ad.inRate, ad.outChannels, ad.names);
+        audioOut->close();
+        const bool ok = opts.realtime && audioOut->open(ad.inRate, ad.outChannels);
+        if (opts.realtime && !ok) emitSimple(EventType::Warning, "audio output unavailable - playing video only on system clock");
+        if (ok) audioOut->setPaused(paused.load());
+        audioOutputOk = ok;
+        return true;
+    }
+
+    void audioLoop() {
+        AudioDecoder ad;
+        AVFrame* frame = av_frame_alloc();
+        int mySerial = serial.load();
+        while (!abortReq) {
+            // live latency control: keep the audio backlog bounded
+            if (live.load() && opts.realtime && audioQ.durationSec() > kLiveMaxLatency) audioQ.dropOldest(kLiveTargetLatency);
+            PktItem it;
+            if (!audioQ.pop(it, 50)) continue;
+            if (it.kind == PktItem::Reconfig) {
+                avcodec_free_context(&ad.ctx);
+                const AVCodec* codec = avcodec_find_decoder(it.par->codec_id);
+                if (codec) {
+                    ad.ctx = avcodec_alloc_context3(codec);
+                    avcodec_parameters_to_context(ad.ctx, it.par);
+                    ad.ctx->pkt_timebase = it.tb;
+                    if (avcodec_open2(ad.ctx, codec, nullptr) < 0) {
+                        avcodec_free_context(&ad.ctx);
+                        emitSimple(EventType::Error, "cannot open audio decoder");
+                    }
+                } else {
+                    emitSimple(EventType::Error, std::string("no decoder for ") + avcodec_get_name(it.par->codec_id));
+                }
+                ad.tb = it.tb;
+                ad.inRate = 0;
+                it.release();
+                continue;
+            }
+            if (it.kind == PktItem::Flush) {
+                mySerial = it.serial;
+                if (ad.ctx) avcodec_flush_buffers(ad.ctx);
+                audioOut->flush();
+                it.release();
+                continue;
+            }
+            if (it.serial != serial.load()) {
+                it.release();
+                continue;
+            }
+            if (!ad.ctx) {
+                if (it.kind == PktItem::Eof) finishAudio();
+                it.release();
+                continue;
+            }
+            int r = it.kind == PktItem::Eof ? avcodec_send_packet(ad.ctx, nullptr) : avcodec_send_packet(ad.ctx, it.pkt);
+            if (r < 0 && r != AVERROR(EAGAIN) && r != AVERROR_EOF) {
+                std::lock_guard<std::mutex> lk(statsMutex);
+                st.decodeErrors++;
+            }
+            while (!abortReq) {
+                r = avcodec_receive_frame(ad.ctx, frame);
+                if (r < 0) break;
+                handleAudioFrame(ad, frame, mySerial);
+                av_frame_unref(frame);
+            }
+            if (it.kind == PktItem::Eof) {
+                avcodec_flush_buffers(ad.ctx);
+                finishAudio();
+            }
+            it.release();
+        }
+        av_frame_free(&frame);
+    }
+
+    void finishAudio() {
+        // let the device drain so the clock reaches the end, then mark done
+        const double deadline = steadyNow() + 2.0;
+        while (!abortReq && audioOutputOk.load() && audioOut->buffered() > 0.01 && steadyNow() < deadline && !paused.load())
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        audioDone = true;
+        checkEnded();
+    }
+
+    void handleAudioFrame(AudioDecoder& ad, AVFrame* f, int mySerial) {
+        if (f->sample_rate <= 0 || f->nb_samples <= 0) return;
+        if (!ad.swr || f->sample_rate != ad.inRate || f->format != ad.inFmt || av_channel_layout_compare(&f->ch_layout, &ad.inLayout) != 0)
+            if (!configureResampler(ad, f)) return;
+        const int ch = ad.outChannels;
+        const int maxOut = swr_get_out_samples(ad.swr, f->nb_samples);
+        if (maxOut <= 0) return;
+        auto block = std::make_shared<AudioBlock>();
+        block->samples.resize((size_t)maxOut * ch);
+        uint8_t* outp[1] = {reinterpret_cast<uint8_t*>(block->samples.data())};
+        const int got = swr_convert(ad.swr, outp, maxOut, (const uint8_t**)f->extended_data, f->nb_samples);
+        if (got <= 0) return;
+        block->samples.resize((size_t)got * ch);
+        block->pts = tsToSec(f->best_effort_timestamp, ad.tb);
+        if (audioAlign.load()) {
+            const double deadline = steadyNow() + 2.0;
+            while (std::isnan(videoStartPts.load()) && audioAlign.load() && !abortReq && serial.load() == mySerial && steadyNow() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const double v = videoStartPts.load();
+            if (!std::isnan(v) && !std::isnan(block->pts) && block->pts + (double)got / ad.inRate < v) return; // before the video restart
+            audioAlign = false;
+        }
+        block->sampleRate = ad.inRate;
+        block->channels = ch;
+        block->channelNames = ad.names;
+        {
+            std::lock_guard<std::mutex> lk(statsMutex);
+            st.audioFramesDecoded++;
+        }
+        meter.push(block->samples.data(), (size_t)got);
+        if (listener) listener->onAudio(block);
+        if (!opts.realtime) return;
+
+        if (audioOutputOk.load()) {
+            size_t off = 0;
+            const size_t frames = (size_t)got;
+            while (off < frames && !abortReq && serial.load() == mySerial) {
+                if (paused.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
+                }
+                const size_t n = audioOut->write(block->samples.data() + off * ch, frames - off);
+                off += n;
+                if (n > 0 && !std::isnan(block->pts)) {
+                    std::lock_guard<std::mutex> lk(clockMutex);
+                    audioWrittenPts = block->pts + (double)off / ad.inRate;
+                    audioWriteTime = steadyNow();
+                } else if (n == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            }
+        } else if (!std::isnan(block->pts)) {
+            // no device: pace roughly against the system clock so onAudio stays near real time
+            for (;;) {
+                if (abortReq || serial.load() != mySerial) break;
+                double clk;
+                {
+                    std::lock_guard<std::mutex> lk(clockMutex);
+                    clk = sys.get();
+                }
+                if (std::isnan(clk) || block->pts - clk < 0.2 || std::fabs(block->pts - clk) > kAvNoSyncThreshold) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ lifecycle
+    void resetForOpen() {
+        abortReq = false;
+        videoQ.setAbort(false);
+        audioQ.setAbort(false);
+        frameQ.setAbort(false);
+        videoQ.clear();
+        audioQ.clear();
+        frameQ.clear();
+        serial = 0;
+        seekReq = false;
+        paused = false;
+        forcePresentOne = false;
+        infoDirty = false;
+        videoActive = audioActive = false;
+        videoDone = audioDone = false;
+        inputEof = false;
+        live = src.live;
+        durationSec = NAN;
+        videoIdx = audioIdx = -1;
+        audioOutputOk = false;
+        lastPresentedPts = NAN;
+        {
+            std::lock_guard<std::mutex> lk(clockMutex);
+            sys = SysClock{};
+            audioWrittenPts = NAN;
+        }
+        {
+            std::lock_guard<std::mutex> lk(statsMutex);
+            st = PlayerStats{};
+            rateWindowStart = 0;
+            rateWindowBytes = 0;
+            hwName = "none";
+        }
+        {
+            std::lock_guard<std::mutex> lk(infoMutex);
+            info = MediaInfo{};
+            signature.clear();
+        }
+        ts.reset();
+        openTime = steadyNow();
+        lastDataTime = 0;
+    }
+
+    void close() {
+        if (!running.exchange(false)) return;
+        abortReq = true;
+        videoQ.setAbort(true);
+        audioQ.setAbort(true);
+        frameQ.setAbort(true);
+        if (inputThread.joinable()) inputThread.join();
+        if (presentThread.joinable()) presentThread.join();
+        if (videoThread.joinable()) videoThread.join();
+        if (audioThread.joinable()) audioThread.join();
+        raw.stop();
+        remux.stop();
+        if (audioOut) audioOut->close();
+        closeInput();
+        videoQ.clear();
+        audioQ.clear();
+        frameQ.clear();
+        setState(PlayerState::Idle);
+    }
+};
+
+// ====================================================================== Player
+
+Player::Player(IPlayerListener* listener, std::unique_ptr<IAudioOutput> audio)
+    : d(std::make_unique<Impl>(listener, audio ? std::move(audio) : makeNullAudioOutput(true))) {}
+
+Player::~Player() { close(); }
+
+bool Player::open(const OpenOptions& opts) {
+    close();
+    d->opts = opts;
+    d->src = classifyUrl(opts.url);
+    d->resetForOpen();
+    if (d->src.mode == InputMode::Ndi) {
+#if defined(LP_HAVE_NDI)
+        // TODO(M4): NdiSource seam - NDI receive is not implemented yet.
+        const std::string m = "NDI input not implemented yet";
+#else
+        const std::string m = "NDI support not built (NDI SDK missing)";
+#endif
+        d->setState(PlayerState::Error, m);
+        return false;
+    }
+    d->teeMode = d->src.mode == InputMode::TeeTs || d->src.mode == InputMode::RtpTs;
+    d->rtpMode = d->src.mode == InputMode::RtpTs;
+    // pre-roll only makes sense for sources read at (roughly) real-time rate
+    d->raw.setPreroll(d->teeMode && (opts.realtime || d->src.live) ? opts.prerollSeconds : 0);
+    avformat_network_init();
+    d->running = true;
+    d->inputThread = std::thread([this] { d->inputLoop(); });
+    return true;
+}
+
+void Player::close() { d->close(); }
+
+void Player::setPaused(bool p) {
+    if (!d->running) return;
+    const PlayerState s = d->state.load();
+    if (s != PlayerState::Playing && s != PlayerState::Paused && s != PlayerState::Buffering) return;
+    d->paused = p;
+    if (d->audioOut) d->audioOut->setPaused(p);
+    {
+        std::lock_guard<std::mutex> lk(d->clockMutex);
+        d->sys.setPaused(p);
+    }
+    d->setState(p ? PlayerState::Paused : PlayerState::Playing);
+}
+
+bool Player::seek(double seconds) {
+    if (!d->running || d->live.load() || std::isnan(d->durationSec.load())) return false;
+    d->seekTarget = std::max(0.0, seconds);
+    d->seekReq = true;
+    return true;
+}
+
+void Player::setVolume(float v) {
+    if (d->audioOut) d->audioOut->setVolume(std::clamp(v, 0.0f, 1.0f));
+}
+
+bool Player::startRecording(const RecordOptions& opts, std::string* error) {
+    if (!d->running) {
+        if (error) *error = "player is not open";
+        return false;
+    }
+    const std::string base = autoRecordingBaseName(d->src.scheme, d->src.host);
+    if (d->teeMode) return d->raw.start(opts, base, error);
+    return d->remux.start(opts, base, error);
+}
+
+void Player::stopRecording() {
+    d->raw.stop();
+    d->remux.stop();
+}
+
+RecordingStatus Player::recordingStatus() const {
+    if (d->teeMode) return d->raw.status();
+    return d->remux.status();
+}
+
+PlayerState Player::state() const { return d->state.load(); }
+
+MediaInfo Player::info() const {
+    std::lock_guard<std::mutex> lk(d->infoMutex);
+    return d->info;
+}
+
+PlayerStats Player::stats() const {
+    PlayerStats s;
+    {
+        std::lock_guard<std::mutex> lk(d->statsMutex);
+        s = d->st;
+        s.hwaccel = d->hwName;
+        if (d->rateWindowStart > 0 && steadyNow() - d->rateWindowStart > 2.0) s.inputBitrateBps = 0; // stalled
+    }
+    s.videoQueueSec = d->videoQ.durationSec() + d->frameQ.spanSec();
+    s.audioBufferedSec = (d->audioOutputOk.load() && d->audioOut ? d->audioOut->buffered() : 0) + d->audioQ.durationSec();
+    s.position = d->lastPresentedPts.load();
+    if (!d->videoActive.load()) { // audio-only: report the audio clock
+        std::lock_guard<std::mutex> lk(d->clockMutex);
+        if (!std::isnan(d->audioWrittenPts)) s.position = d->audioWrittenPts - (d->audioOutputOk.load() ? d->audioOut->buffered() : 0);
+    }
+    s.wallclock = d->wallclock();
+    return s;
+}
+
+TsSnapshot Player::tsSnapshot() const {
+    if (!d->teeMode) return TsSnapshot{};
+    return d->ts.snapshot();
+}
+
+bool Player::isTsSource() const { return d->teeMode; }
+MeterSnapshot Player::audioMeters() const { return d->meter.snapshot(); }
+double Player::duration() const { return d->durationSec.load(); }
+bool Player::isLive() const { return d->live.load(); }
+
+} // namespace lp

@@ -106,7 +106,9 @@ void VideoWidget::paintGL() {
     const qreal dpr = devicePixelRatioF();
     const QRectF vr = videoRect();
     bool drewGl = false;
+    QPainter p(this);
     if (m_glOk && m_frame) {
+        p.beginNativePainting();
         if (m_texDirty || !m_tex) {
             if (!m_tex || m_texW != m_frame->width || m_texH != m_frame->height) {
                 delete m_tex;
@@ -136,9 +138,9 @@ void VideoWidget::paintGL() {
         if (m_vao->isCreated()) m_vao->release(); else m_vbo->release();
         m_tex->release();
         m_prog->release();
+        p.endNativePainting();
         drewGl = true;
     }
-    QPainter p(this);
     if (!drewGl) {
         p.fillRect(rect(), QColor(10, 10, 13));
         if (m_frame) {

@@ -99,13 +99,17 @@ protected:
     void mousePressEvent(QMouseEvent* e) override { if (onPress) onPress(e); else QWidget::mousePressEvent(e); }
 };
 
-// ---- SCTE-35 event interpretation (title is "splice_insert OUT id=0x4800008F dur=60.29s") -----------
+// ---- SCTE-35 event interpretation -------------------------------------------------------------
+// Structured data from lp::parseScte35 (see src/analysis/Scte35.cpp): the command object sits under
+// data[<command name>], e.g. data["splice_insert"]["break_duration"]["duration_s"]. Segmentation
+// descriptors (time_signal) map Start/End type ids to OUT/IN.
 struct ScteInfo {
     QString command;     // splice_insert, time_signal, ...
     QString eventId;     // "0x4800008F"
     enum Dir { None, Out, In } dir = None;
-    double dur = NAN;    // break duration seconds
+    double dur = NAN;    // break / segmentation duration seconds
     bool cancel = false;
+    QString segType;     // first segmentation_type_name, if any
 };
 
 inline const nlohmann::json* findKey(const nlohmann::json& j, const char* key, int depth = 0) {
@@ -122,45 +126,57 @@ inline const nlohmann::json* findKey(const nlohmann::json& j, const char* key, i
     return nullptr;
 }
 
+inline bool jsonTrue(const nlohmann::json& v) {
+    if (v.is_boolean()) return v.get<bool>();
+    if (v.is_number()) return v.get<double>() != 0;
+    return false;
+}
+
+inline QString hexId(const nlohmann::json& v) {
+    if (v.is_number_unsigned() || v.is_number_integer())
+        return QStringLiteral("0x%1").arg(v.get<quint64>(), 8, 16, QChar('0')).toUpper().replace("0X", "0x");
+    if (v.is_string()) return QString::fromStdString(v.get<std::string>());
+    return {};
+}
+
 inline ScteInfo parseScte(const lp::AnalysisEvent& e) {
     ScteInfo s;
-    QString t = QString::fromStdString(e.title);
-    static const QRegularExpression cmdRe(R"(^\s*([A-Za-z_0-9]+))");
-    if (auto m = cmdRe.match(t); m.hasMatch()) s.command = m.captured(1);
-    static const QRegularExpression outRe(R"(\bOUT\b)"), inRe(R"(\bIN\b)"), durRe(R"(dur(?:ation)?\s*=\s*([0-9.]+)\s*s)"),
-        idRe(R"(id\s*=\s*(0x[0-9A-Fa-f]+|\d+))");
-    if (outRe.match(t).hasMatch()) s.dir = ScteInfo::Out;
-    else if (inRe.match(t).hasMatch()) s.dir = ScteInfo::In;
-    if (auto m = durRe.match(t); m.hasMatch()) s.dur = m.captured(1).toDouble();
-    if (auto m = idRe.match(t); m.hasMatch()) s.eventId = m.captured(1);
-    s.cancel = t.contains("cancel", Qt::CaseInsensitive);
-
     const auto& d = e.data;
-    if (d.is_object() || d.is_array()) {
-        if (s.dir == ScteInfo::None)
-            if (auto* o = findKey(d, "out_of_network_indicator"))
-                if (o->is_boolean() || o->is_number_integer()) s.dir = (o->is_boolean() ? o->get<bool>() : o->get<int>() != 0) ? ScteInfo::Out : ScteInfo::In;
-        if (s.eventId.isEmpty())
-            if (auto* o = findKey(d, "splice_event_id")) {
-                if (o->is_number_unsigned()) s.eventId = QString("0x%1").arg(o->get<quint64>(), 8, 16, QChar('0')).toUpper().replace("0X", "0x");
-                else if (o->is_string()) s.eventId = QString::fromStdString(o->get<std::string>());
-            }
-        if (std::isnan(s.dur))
-            if (auto* o = findKey(d, "break_duration")) {
-                if (o->is_number()) { double v = o->get<double>(); s.dur = v > 1e5 ? v / 90000.0 : v; }
-                else if (o->is_object()) {
-                    for (const char* k : {"seconds", "duration_sec", "duration_seconds", "sec"})
-                        if (o->contains(k) && (*o)[k].is_number()) { s.dur = (*o)[k].get<double>(); break; }
-                    if (std::isnan(s.dur) && o->contains("duration") && (*o)["duration"].is_number()) {
-                        double v = (*o)["duration"].get<double>();
-                        s.dur = v > 1e5 ? v / 90000.0 : v;
-                    }
+    if (d.is_object()) {
+        if (auto it = d.find("splice_command_name"); it != d.end() && it->is_string())
+            s.command = QString::fromStdString(it->get<std::string>());
+        if (auto it = d.find("splice_insert"); it != d.end() && it->is_object()) {
+            const auto& si = *it;
+            if (auto f = si.find("splice_event_id"); f != si.end()) s.eventId = hexId(*f);
+            if (auto f = si.find("splice_event_cancel_indicator"); f != si.end()) s.cancel = jsonTrue(*f);
+            if (!s.cancel)
+                if (auto f = si.find("out_of_network_indicator"); f != si.end())
+                    s.dir = jsonTrue(*f) ? ScteInfo::Out : ScteInfo::In;
+            if (auto f = si.find("break_duration"); f != si.end() && f->is_object())
+                if (auto ds = f->find("duration_s"); ds != f->end() && ds->is_number()) s.dur = ds->get<double>();
+        }
+        if (auto it = d.find("descriptors"); it != d.end() && it->is_array()) {
+            for (const auto& desc : *it) {
+                if (!desc.is_object() || !desc.contains("segmentation_type_id")) continue;
+                if (s.segType.isEmpty() && desc.contains("segmentation_type_name") && desc["segmentation_type_name"].is_string())
+                    s.segType = QString::fromStdString(desc["segmentation_type_name"].get<std::string>());
+                if (s.dir == ScteInfo::None && !jsonTrue(desc.value("segmentation_event_cancel_indicator", nlohmann::json(0)))) {
+                    int t = desc["segmentation_type_id"].is_number() ? desc["segmentation_type_id"].get<int>() : 0;
+                    // Start/Begin type ids are even in the 0x10..0x51 ranges (0x10 Program Start, 0x22 Break Start,
+                    // 0x30/0x32/0x34/0x36/0x38/0x3A/0x3C/0x3E/0x40/0x44/0x46/0x50 ... Start); End = Start + 1.
+                    if (t >= 0x10) s.dir = (t % 2 == 0) ? ScteInfo::Out : ScteInfo::In;
+                    if (std::isnan(s.dur) && desc.contains("segmentation_duration_s") && desc["segmentation_duration_s"].is_number())
+                        s.dur = desc["segmentation_duration_s"].get<double>();
+                    if (s.eventId.isEmpty() && desc.contains("segmentation_event_id")) s.eventId = hexId(desc["segmentation_event_id"]);
                 }
             }
-        if (s.command.isEmpty())
-            if (auto* o = findKey(d, "command_name"); o && o->is_string()) s.command = QString::fromStdString(o->get<std::string>());
+        }
     }
-    if (s.command.isEmpty()) s.command = QStringLiteral("scte35");
+    if (s.command.isEmpty()) {
+        static const QRegularExpression cmdRe(R"(^\s*([A-Za-z_0-9]+))");
+        if (auto m = cmdRe.match(QString::fromStdString(e.title)); m.hasMatch()) s.command = m.captured(1);
+        else s.command = QStringLiteral("scte35");
+    }
     return s;
 }
 

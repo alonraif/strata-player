@@ -3,12 +3,26 @@
 #include <QPalette>
 #include <QPixmap>
 #include <QSurfaceFormat>
+#include <QOpenGLWidget>
+#include <QProxyStyle>
 #include <QStyleFactory>
+
+namespace {
+// Fusion, but a left click on a slider groove jumps straight to that position (seek bar).
+class AppStyle : public QProxyStyle {
+public:
+    using QProxyStyle::QProxyStyle;
+    int styleHint(StyleHint hint, const QStyleOption* opt, const QWidget* w, QStyleHintReturn* ret) const override {
+        if (hint == QStyle::SH_Slider_AbsoluteSetButtons) return Qt::LeftButton;
+        return QProxyStyle::styleHint(hint, opt, w, ret);
+    }
+};
+} // namespace
 #include <QTimer>
 #include "MainWindow.h"
 
 static void applyDarkPalette(QApplication& app) {
-    app.setStyle(QStyleFactory::create("Fusion"));
+    app.setStyle(new AppStyle(QStyleFactory::create("Fusion")));
     QPalette p;
     const QColor bg(30, 32, 36), base(24, 26, 30), text(224, 227, 232), accent(61, 139, 253);
     p.setColor(QPalette::Window, bg);
@@ -76,6 +90,10 @@ int main(int argc, char** argv) {
             if (!file.isEmpty()) {
                 QPixmap pm = w.grab();
                 if (!pm.save(file)) qWarning("failed to save screenshot to %s", qPrintable(file));
+                if (auto* gl = w.findChild<QOpenGLWidget*>()) {
+                    QString f2 = file; f2.replace(".png", "-video.png");
+                    gl->grabFramebuffer().save(f2);
+                }
             }
             app.quit();
         });

@@ -40,6 +40,8 @@ protected:
     void dropEvent(QDropEvent*) override;
 
 private:
+    void showScteBadge(const lp::AnalysisEvent& ev);
+    std::vector<lp::AnalysisEvent> m_pendingScte; // cues read ahead of playback, shown at their splice pts
     void buildUi();
     void buildMenus();
     void buildToolbar();

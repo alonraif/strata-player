@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "panel_common.h"
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
@@ -396,6 +397,7 @@ void MainWindow::openSource(const QString& urlIn, const lp::OpenOptions* optsIn)
     m_video->clear();
     m_inspector->clear();
     m_timeline->clear();
+    m_pendingScte.clear();
     m_scopes->clear();
     m_meters->clear();
     m_events->clear();
@@ -565,18 +567,22 @@ void MainWindow::onEvent(const lp::AnalysisEvent& ev) {
     m_timeline->addEvent(ev);
     m_ts->addEvent(ev);
     if (ev.type == lp::EventType::Scte35) {
-        const QString title = QString::fromStdString(ev.title);
-        static const QRegularExpression outRe("\\bOUT\\b|\\bStart\\b", QRegularExpression::CaseInsensitiveOption);
-        static const QRegularExpression inRe("\\bIN\\b|\\bEnd\\b|\\bReturn\\b", QRegularExpression::CaseInsensitiveOption);
-        static const QRegularExpression durRe("dur(?:ation)?=([0-9.]+)");
-        double dur = 0;
-        auto m = durRe.match(title);
-        if (m.hasMatch()) dur = m.captured(1).toDouble();
-        if (outRe.match(title).hasMatch() && !inRe.match(title).hasMatch()) m_video->scte35Event(true, dur, title);
-        else m_video->scte35Event(false, 0, inRe.match(title).hasMatch() ? tr("IN / RETURN") : title.left(40));
+        // Files are read ahead of playback: hold the badge until the playhead reaches the splice time.
+        const double pos = m_stats.position;
+        if (!std::isnan(ev.pts) && (std::isnan(pos) || (ev.pts > pos + 0.1 && ev.pts - pos < 600))) m_pendingScte.push_back(ev);
+        else showScteBadge(ev);
     } else if (ev.type == lp::EventType::Error) {
         statusBar()->showMessage(QString::fromStdString(ev.title), 5000);
     }
+}
+
+void MainWindow::showScteBadge(const lp::AnalysisEvent& ev) {
+    const panel::ScteInfo si = panel::parseScte(ev);
+    QString label = si.command;
+    if (!si.eventId.isEmpty()) label += "  " + si.eventId;
+    if (!si.segType.isEmpty()) label += "  " + si.segType;
+    if (si.dir == panel::ScteInfo::Out) m_video->scte35Event(true, std::isnan(si.dur) ? 0 : si.dur, label);
+    else m_video->scte35Event(false, 0, si.dir == panel::ScteInfo::In ? tr("IN / RETURN  ") + si.eventId : label);
 }
 
 void MainWindow::onStats(const lp::PlayerStats& s) {
@@ -589,6 +595,10 @@ void MainWindow::onStats(const lp::PlayerStats& s) {
     m_stHw->setText(tr("HW: %1").arg(s.hwaccel.empty() ? tr("none") : QString::fromStdString(s.hwaccel)));
     if (!std::isnan(s.position)) {
         m_timeline->setPosition(s.position);
+        for (auto it = m_pendingScte.begin(); it != m_pendingScte.end();) {
+            if (it->pts <= s.position || it->pts - s.position > 600) { showScteBadge(*it); it = m_pendingScte.erase(it); }
+            else ++it;
+        }
         if (!m_seeking) {
             m_posLabel->setText(fmtTime(s.position, true));
             if (!m_live && !std::isnan(m_duration) && m_duration > 0)

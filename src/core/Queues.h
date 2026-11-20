@@ -16,6 +16,7 @@ struct PktItem {
     AVCodecParameters* par = nullptr; // Reconfig
     AVRational tb{1, 90000};
     AVRational frameRate{0, 1};  // Reconfig
+    AVRational sar{0, 1};        // Reconfig (stream-level sample aspect ratio)
     double startPts = NAN;       // Reconfig
     int streamIndex = -1;        // Reconfig
     int serial = 0;

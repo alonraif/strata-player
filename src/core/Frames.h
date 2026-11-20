@@ -29,6 +29,7 @@ struct VideoFrame {
     std::vector<uint8_t> rgba;     // width*height*4, stride = width*4, RGBA8888
     std::shared_ptr<YuvImage> scope; // downscaled (<= 640 wide) 8-bit 4:4:4 copy for scopes; may be null
     int codedWidth = 0, codedHeight = 0;
+    double sar = 1.0;              // sample (pixel) aspect ratio; display aspect = width * sar / height
     char pictType = '?';           // 'I','P','B','S','?'
     bool keyframe = false;
     bool interlaced = false, topFieldFirst = false;

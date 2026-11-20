@@ -140,6 +140,7 @@ struct Player::Impl {
     bool teeMode = false;
     bool rtpMode = false;
     std::atomic<bool> inputEof{false};
+    std::atomic<bool> inputLost{false};
 
     TsAnalyzer ts;
     RawRecorder raw;
@@ -180,6 +181,12 @@ struct Player::Impl {
     std::atomic<double> lastPresentedPts{NAN};
     // after a seek: audio is dropped until the first video frame so both restart together
     std::atomic<bool> audioAlign{false};
+    // false until the audio pipeline produced its first clock value (or found it has none) after
+    // open/seek; the presenter shows the first frame and then holds until then (max 1 s)
+    std::atomic<bool> audioClockReady{false};
+    bool wasAudioMaster = false; // presenter thread
+    bool audioRunning = false;
+    double audioFirstRaw = 0;
     std::atomic<double> videoStartPts{NAN};
 
     Impl(IPlayerListener* l, std::unique_ptr<IAudioOutput> a) : listener(l), audioOut(std::move(a)) {
@@ -226,8 +233,11 @@ struct Player::Impl {
         const double now = steadyNow();
         if (d->opening.load() && now > d->openDeadline) return 1;
         if (d->live.load() && !d->opening.load() && d->state.load() == PlayerState::Playing && d->lastDataTime.load() > 0 &&
-            now - d->lastDataTime.load() > 2.0)
+            now - d->lastDataTime.load() > 2.0) {
             d->setState(PlayerState::Buffering, "no data received");
+            if (d->opts.autoReconnect && !d->inputLost.exchange(true))
+                d->emitSimple(EventType::Warning, "input lost, reconnecting", NAN, {{"reason", "no data for 2 s"}});
+        }
         return 0;
     }
 
@@ -240,7 +250,10 @@ struct Player::Impl {
     void noteBytes(size_t n) {
         const double now = steadyNow();
         lastDataTime = now;
-        if (state.load() == PlayerState::Buffering && !paused.load()) setState(PlayerState::Playing, "data resumed");
+        if (state.load() == PlayerState::Buffering && !paused.load() && !opening.load()) {
+            setState(PlayerState::Playing, "data resumed");
+            if (inputLost.exchange(false)) emitSimple(EventType::Info, "reconnected", NAN, {{"reason", "data resumed"}});
+        }
         std::lock_guard<std::mutex> lk(statsMutex);
         st.bytesRead += n;
         rateWindowBytes += n;
@@ -431,6 +444,7 @@ struct Player::Impl {
         it.tb = s->time_base;
         it.frameRate = s->avg_frame_rate.num > 0 ? s->avg_frame_rate : s->r_frame_rate;
         it.startPts = tsToSec(s->start_time, s->time_base);
+        it.sar = av_guess_sample_aspect_ratio(fmt, s, nullptr);
         it.streamIndex = idx;
         it.serial = serial.load();
         return it;
@@ -506,6 +520,13 @@ struct Player::Impl {
             if (r < 0) {
                 if (abortReq) break;
                 const bool eof = r == AVERROR_EOF || (fmt->pb && avio_feof(fmt->pb));
+                if (isLive && opts.autoReconnect) {
+                    if (!reconnect(eof ? "end of stream" : "input error: " + avErr(r))) break;
+                    eofSent = false;
+                    waitKey = true;
+                    waitKeySince = steadyNow();
+                    continue;
+                }
                 if (!eof && isLive) {
                     const std::string m = "input error: " + avErr(r);
                     emitSimple(EventType::Error, m);
@@ -542,6 +563,65 @@ struct Player::Impl {
             }
         }
         av_packet_free(&pkt);
+    }
+
+    // Live source lost: close and reopen until it works. Returns false if aborted.
+    bool reconnect(const std::string& reason) {
+        emitSimple(EventType::Warning, "input lost, reconnecting", NAN, {{"reason", reason}});
+        inputLost = true;
+        setState(PlayerState::Buffering, "input lost, reconnecting");
+        closeInput();
+        int attempt = 0;
+        while (!abortReq) {
+            const double until = steadyNow() + std::max(0.1, opts.reconnectDelaySec);
+            while (!abortReq && steadyNow() < until) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (abortReq) break;
+            ++attempt;
+            opening = true;
+            openDeadline = steadyNow() + (opts.openTimeoutSec > 0 ? opts.openTimeoutSec : 10.0);
+            std::string err;
+            const bool ok = openInput(err);
+            opening = false;
+            if (ok) break;
+            closeInput();
+            if (!abortReq) emitSimple(EventType::Warning, "reconnect attempt " + std::to_string(attempt) + " failed", NAN, {{"error", err}});
+        }
+        if (abortReq) return false;
+        // restart the decode pipelines on the new input (stream layout / timestamps may differ)
+        const int s = ++serial;
+        videoQ.clear();
+        audioQ.clear();
+        frameQ.clear();
+        {
+            std::lock_guard<std::mutex> lk(clockMutex);
+            sys.invalidate();
+            audioWrittenPts = NAN;
+        }
+        audioClockReady = !opts.realtime;
+        inputEof = false;
+        videoDone = audioDone = false;
+        const int v = videoActive ? av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0) : -1;
+        const int a = audioActive ? av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, v, nullptr, 0) : -1;
+        PktItem f1;
+        f1.kind = PktItem::Flush;
+        f1.serial = s;
+        PktItem f2 = f1;
+        videoIdx = v >= 0 ? v : -1;
+        audioIdx = a >= 0 ? a : -1;
+        if (videoActive) {
+            videoQ.push(std::move(f1));
+            if (videoIdx >= 0) videoParSig = parSig(videoIdx), videoQ.push(makeReconfig(videoIdx));
+        }
+        if (audioActive) {
+            audioQ.push(std::move(f2));
+            if (audioIdx >= 0) audioParSig = parSig(audioIdx), audioQ.push(makeReconfig(audioIdx));
+        }
+        refreshInfo(true, true);
+        lastDataTime = steadyNow();
+        inputLost = false;
+        emitSimple(EventType::Info, "reconnected", NAN, {{"attempts", attempt}, {"reason", reason}});
+        setState(paused ? PlayerState::Paused : PlayerState::Playing, "reconnected");
+        return true;
     }
 
     void checkStreamChange() {
@@ -600,6 +680,7 @@ struct Player::Impl {
         if (audioActive) audioQ.push(std::move(f2));
         videoStartPts = NAN;
         audioAlign = videoActive.load() && audioActive.load();
+        audioClockReady = !opts.realtime;
         eofSent = false;
         inputEof = false;
         videoDone = false;
@@ -693,6 +774,7 @@ struct Player::Impl {
         bool hwFailed = false;
         AVRational tb{1, 90000};
         AVRational frameRate{0, 1};
+        AVRational sar{0, 1};
         double startPts = NAN;
         int streamIndex = -1;
         SwsContext* swsRgba = nullptr;
@@ -771,6 +853,7 @@ struct Player::Impl {
                 it.par = nullptr;
                 vd.tb = it.tb;
                 vd.frameRate = it.frameRate;
+                vd.sar = it.sar;
                 vd.startPts = it.startPts;
                 vd.streamIndex = it.streamIndex;
                 vd.hwFailed = false;
@@ -888,6 +971,10 @@ struct Player::Impl {
         vf->height = srcFrame->height;
         vf->codedWidth = vd.ctx->coded_width;
         vf->codedHeight = vd.ctx->coded_height;
+        {
+            AVRational sar = frame->sample_aspect_ratio.num > 0 && frame->sample_aspect_ratio.den > 0 ? frame->sample_aspect_ratio : vd.sar;
+            vf->sar = sar.num > 0 && sar.den > 0 ? av_q2d(sar) : 1.0;
+        }
         vf->pictType = av_get_picture_type_char(frame->pict_type);
         vf->keyframe = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
         vf->interlaced = (frame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
@@ -988,15 +1075,38 @@ struct Player::Impl {
         audioMaster = false;
         const double now = steadyNow();
         if (audioOutputOk.load() && opts.realtime && !std::isnan(audioWrittenPts) && (paused.load() || now - audioWriteTime < 0.5)) {
+            // Raw audio clock = written pts - device buffer estimate. Real devices report buffered()
+            // in bursts (CoreAudio pulls 10-40 ms at a time, QAudioSink's free space is polled), so the
+            // raw value jitters by more than a frame. Run the system clock as a PLL locked to it:
+            // small errors are corrected slowly, big ones (seek, underrun, discontinuity) snap.
             const double a = audioWrittenPts - audioOut->buffered();
             audioMaster = true;
-            sys.set(a);
+            const double pred = sys.valid() ? sys.get() : NAN;
+            // Until the device has actually consumed something the raw clock stands still (the
+            // output is pre-filling its buffer); hold the clock there instead of letting it run.
+            if (!wasAudioMaster) audioFirstRaw = a, audioRunning = false;
+            const bool startedNow = !audioRunning && a > audioFirstRaw + 0.004;
+            if (startedNow) audioRunning = true;
+            if (std::isnan(pred) || paused.load() || !audioRunning || startedNow || std::fabs(a - pred) > 0.15) {
+                sys.set(a);
+                if (!audioRunning) sys.setPaused(true), sys.set(a);
+            } else {
+                sys.set(pred + (a - pred) * 0.02);
+            }
+            if (std::getenv("LP_DEBUG_SYNC") && !std::isnan(pred) && std::fabs(a - pred) > 0.02)
+                fprintf(stderr, "[clk] raw=%.3f pred=%.3f err=%.3f buffered=%.3f t=%.3f\n", a, pred, a - pred, audioWrittenPts - a, wallclock());
+            wasAudioMaster = true;
             if (paused.load()) sys.setPaused(true);
-            return a;
+            else if (audioRunning) sys.setPaused(false);
+            return sys.get();
         }
+        wasAudioMaster = false;
+        if (!paused.load()) sys.setPaused(false); // may have been held while the device pre-filled
         return sys.get();
     }
 
+    int presentedSinceSync = 0;
+    double syncWaitStart = 0;
     void presentLoop() {
         int curSerial = serial.load();
         double frameDur = 0.04;
@@ -1011,7 +1121,10 @@ struct Player::Impl {
                 frameQ.popFront();
                 continue;
             }
-            if (fi.serial != curSerial) curSerial = fi.serial;
+            if (fi.serial != curSerial || presentedSinceSync == 0) {
+                if (fi.serial != curSerial) presentedSinceSync = 0;
+                curSerial = fi.serial;
+            }
             if (fi.eof) {
                 frameQ.popFront();
                 videoDone = true;
@@ -1023,6 +1136,10 @@ struct Player::Impl {
             if (forcePresentOne.exchange(false) || !opts.realtime || std::isnan(pts)) {
                 frameQ.popFront();
                 present(fi.frame, 0);
+                continue;
+            }
+            if (audioActive.load() && !audioClockReady.load() && presentedSinceSync > 0 && steadyNow() - syncWaitStart < 1.0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
             bool audioMaster = false;
@@ -1065,6 +1182,8 @@ struct Player::Impl {
                 continue;
             }
             if (diff < -frameDur && frameQ.size() > 1) {
+                if (std::getenv("LP_DEBUG_SYNC"))
+                    fprintf(stderr, "[sync] drop pts=%.3f clk=%.3f diff=%.3f audioMaster=%d t=%.3f\n", pts, clk, diff, (int)audioMaster, wallclock());
                 frameQ.popFront();
                 std::lock_guard<std::mutex> lk(statsMutex);
                 st.videoFramesDropped++;
@@ -1076,6 +1195,7 @@ struct Player::Impl {
     }
 
     void present(const std::shared_ptr<VideoFrame>& f, double diff) {
+        if (presentedSinceSync++ == 0) syncWaitStart = steadyNow();
         lastPresentedPts = f->pts;
         {
             std::lock_guard<std::mutex> lk(statsMutex);
@@ -1131,6 +1251,7 @@ struct Player::Impl {
         audioOut->close();
         const bool ok = opts.realtime && audioOut->open(ad.inRate, ad.outChannels);
         if (opts.realtime && !ok) emitSimple(EventType::Warning, "audio output unavailable - playing video only on system clock");
+        if (!ok) audioClockReady = true;
         if (ok) audioOut->setPaused(paused.load());
         audioOutputOk = ok;
         return true;
@@ -1201,6 +1322,7 @@ struct Player::Impl {
     }
 
     void finishAudio() {
+        audioClockReady = true;
         // let the device drain so the clock reaches the end, then mark done
         const double deadline = steadyNow() + 2.0;
         while (!abortReq && audioOutputOk.load() && audioOut->buffered() > 0.01 && steadyNow() < deadline && !paused.load())
@@ -1256,6 +1378,7 @@ struct Player::Impl {
                     std::lock_guard<std::mutex> lk(clockMutex);
                     audioWrittenPts = block->pts + (double)off / ad.inRate;
                     audioWriteTime = steadyNow();
+                    audioClockReady = true;
                 } else if (n == 0) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
@@ -1292,10 +1415,12 @@ struct Player::Impl {
         videoActive = audioActive = false;
         videoDone = audioDone = false;
         inputEof = false;
+        inputLost = false;
         live = src.live;
         durationSec = NAN;
         videoIdx = audioIdx = -1;
         audioOutputOk = false;
+        audioClockReady = !opts.realtime;
         lastPresentedPts = NAN;
         {
             std::lock_guard<std::mutex> lk(clockMutex);
@@ -1451,6 +1576,7 @@ TsSnapshot Player::tsSnapshot() const {
 
 bool Player::isTsSource() const { return d->teeMode; }
 MeterSnapshot Player::audioMeters() const { return d->meter.snapshot(); }
+void Player::resetLoudness() { d->meter.resetLoudness(); }
 double Player::duration() const { return d->durationSec.load(); }
 bool Player::isLive() const { return d->live.load(); }
 

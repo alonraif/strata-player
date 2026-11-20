@@ -82,6 +82,7 @@ protected:
     static void SetUpTestSuite() {
         av_log_set_level(AV_LOG_ERROR);
         dir = lptest::tempDir();
+        fs::create_directories(dir); // may have been removed by a previous suite's teardown
         lptest::MediaSpec ts;
         ts.path = (dir / "mpeg2_tc.ts").string();
         ts.timecode = "10:00:00:00";
@@ -102,6 +103,10 @@ protected:
         mkv.fps = AVRational{30000, 1001};
         mkv.seconds = 1.5;
         ASSERT_EQ(lptest::makeMedia(mkv), "");
+    }
+    static void TearDownTestSuite() {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
     }
     static inline fs::path dir;
 };

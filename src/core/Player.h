@@ -42,6 +42,12 @@ struct OpenOptions {
     bool convertRgba = true;         // false: skip RGBA conversion (headless)
     double prerollSeconds = 60.0;    // raw recorder ring buffer length (0 disables)
     double openTimeoutSec = 10.0;
+    // Live network sources: when the input ends or errors, emit Warning "input lost, reconnecting",
+    // go to Buffering and reopen every reconnectDelaySec until it works (or close()), then emit Info
+    // "reconnected". A raw recording keeps appending to the same file across the gap. UDP/RTP never
+    // "end": a data stall > 2 s emits the same pair of events when the data stops and resumes.
+    bool autoReconnect = true;
+    double reconnectDelaySec = 2.0;
     std::map<std::string, std::string> avOptions; // passed to avformat_open_input / protocol
 };
 
@@ -108,6 +114,7 @@ public:
     TsSnapshot tsSnapshot() const;           // empty if source is not TS
     bool isTsSource() const;
     MeterSnapshot audioMeters() const;
+    void resetLoudness();                    // restart integrated loudness / LRA / true-peak max
     double duration() const;                 // NaN for live
     bool isLive() const;
 

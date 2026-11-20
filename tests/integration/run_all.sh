@@ -281,6 +281,35 @@ EOF
     record "SRT record + probe" SKIP "ffmpeg without libsrt"
   fi
 
+  # --- UDP sender stops for 3 s and restarts: player reports the loss and recovers
+  P=$(free_port)
+  ( "$PY" "$WORK/udp_send.py" "$SRC_TS" 127.0.0.1 "$P" 4 "$SRC_RATE"; sleep 3; "$PY" "$WORK/udp_send.py" "$SRC_TS" 127.0.0.1 "$P" 5 "$SRC_RATE" ) &
+  SENDPID=$!; PIDS+=("$SENDPID")
+  sleep 0.2
+  if "$CLI" --dump-events "udp://127.0.0.1:$P" --duration 13 >"$WORK/udp_gap.json" 2>"$WORK/udp_gap.err" && \
+     pycheck "$WORK/udp_gap.json" "any(e['title']=='input lost, reconnecting' for e in events) and any(e['title']=='reconnected' for e in events) and s['video_frames']>=180" 2>>"$WORK/udp_gap.err"; then
+    record "UDP gap -> lost/reconnected" PASS
+  else record "UDP gap -> lost/reconnected" FAIL "$(tail -1 "$WORK/udp_gap.err")"; fi
+  wait "$SENDPID" 2>/dev/null
+
+  # --- SRT listener goes away for 3 s: caller reconnects, raw recording continues in the same file
+  if "$FFMPEG" -hide_banner -protocols 2>/dev/null | grep -q "^ *srt$"; then
+    P=$(free_port); OUT="$WORK/srt_gap"; mkdir -p "$OUT"
+    ( "${FF[@]}" -re -t 4 -i "$SRC_TS" -c copy -f mpegts "srt://127.0.0.1:$P?mode=listener" >/dev/null 2>&1; sleep 3
+      "${FF[@]}" -re -t 6 -i "$SRC_TS" -c copy -f mpegts "srt://127.0.0.1:$P?mode=listener" >/dev/null 2>&1 ) &
+    SENDPID=$!; PIDS+=("$SENDPID")
+    sleep 1
+    "$CLI" --record "srt://127.0.0.1:$P?mode=caller" --out "$OUT" --duration 13 --file gap.ts >"$WORK/srt_gap_rec.json" 2>"$WORK/srt_gap.err" &
+    RECPID=$!; PIDS+=("$RECPID")
+    wait "$RECPID"; RC=$?; wait "$SENDPID" 2>/dev/null
+    # 4 s at 7 Mb/s ~ 3.5 MB: more than ~5 MB in one file means data after the reconnect was appended
+    if [ $RC -eq 0 ] && pycheck "$WORK/srt_gap_rec.json" "d['file_count']==1 and d['bytes_written']>5000000" 2>>"$WORK/srt_gap.err"; then
+      record "SRT reconnect, recording continues" PASS "$(pycheck "$WORK/srt_gap_rec.json" "print(d['bytes_written']) or True" 2>/dev/null) bytes"
+    else record "SRT reconnect, recording continues" FAIL "rc=$RC $(tail -1 "$WORK/srt_gap.err")"; fi
+  else
+    record "SRT reconnect, recording continues" SKIP "ffmpeg without libsrt"
+  fi
+
   # --- RTP (TS over RTP, header stripped by liveu-cli)
   P=$(free_port); OUT="$WORK/rtp_rec"; mkdir -p "$OUT"
   "$CLI" --record "rtp://127.0.0.1:$P" --out "$OUT" --duration 4 --file rtp.ts >"$WORK/rtp.json" 2>"$WORK/rtp.err" &

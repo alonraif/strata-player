@@ -2,89 +2,219 @@
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFontDatabase>
+#include <QGuiApplication>
 #include <QMimeData>
+#include <QOffscreenSurface>
 #include <QOpenGLBuffer>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
 #include <QOpenGLShaderProgram>
-#include <QOpenGLVertexArrayObject>
 #include <QOpenGLTexture>
+#include <QOpenGLVertexArrayObject>
+#include <QOpenGLWidget>
 #include <QPainter>
+#include <QPaintEvent>
 #include <QTimer>
 #include <QUrl>
+#include <QVBoxLayout>
 #include <cmath>
 
-VideoWidget::VideoWidget(QWidget* parent) : QOpenGLWidget(parent) {
+// ------------------------------------------------------------------ child views
+
+// GL view: uploads the RGBA frame as a texture; overlays drawn with QPainter on top.
+class VideoGlView : public QOpenGLWidget, protected QOpenGLFunctions {
+public:
+    explicit VideoGlView(VideoWidget* host) : QOpenGLWidget(host), m_host(host) {}
+    ~VideoGlView() override {
+        if (m_prog || m_tex) {
+            makeCurrent();
+            delete m_tex;
+            delete m_prog;
+            delete m_vbo;
+            delete m_vao;
+            doneCurrent();
+        }
+    }
+    bool glOk() const { return m_glOk; }
+    void markDirty() { m_texDirty = true; }
+
+protected:
+    void initializeGL() override {
+        if (!context() || !context()->isValid()) { m_glOk = false; return; }
+        initializeOpenGLFunctions();
+        m_prog = new QOpenGLShaderProgram;
+        const bool core = context()->format().profile() == QSurfaceFormat::CoreProfile;
+        const char* hdr = core ? "#version 150\n" : "";
+        const char* vsIn = core ? "in" : "attribute";
+        const char* vsOut = core ? "out" : "varying";
+        const char* fsIn = core ? "in" : "varying";
+        QString vs = QString("%1%2 vec2 pos;\n%3 vec2 uv;\nuniform vec4 rect;\n"
+                             "void main(){ vec2 p = rect.xy + (pos*0.5+0.5)*rect.zw; gl_Position = vec4(p,0.0,1.0); uv = vec2(pos.x*0.5+0.5, 0.5-pos.y*0.5);}\n")
+                         .arg(hdr, vsIn, vsOut);
+        QString fs = QString("%1%2 vec2 uv;\nuniform sampler2D tex;\n%3"
+                             "void main(){ %4 = vec4(texture2D(tex, uv).rgb, 1.0);}\n")
+                         .arg(hdr, fsIn, core ? "out vec4 fragColor;\n#define texture2D texture\n" : "", core ? "fragColor" : "gl_FragColor");
+        m_glOk = m_prog->addShaderFromSourceCode(QOpenGLShader::Vertex, vs) && m_prog->addShaderFromSourceCode(QOpenGLShader::Fragment, fs);
+        if (m_glOk) {
+            m_prog->bindAttributeLocation("pos", 0);
+            m_glOk = m_prog->link();
+        }
+        if (m_glOk) {
+            static const GLfloat quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+            m_vao = new QOpenGLVertexArrayObject;
+            if (m_vao->create()) m_vao->bind();
+            m_vbo = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer);
+            m_vbo->create();
+            m_vbo->bind();
+            m_vbo->allocate(quad, sizeof(quad));
+            m_prog->enableAttributeArray(0);
+            m_prog->setAttributeBuffer(0, GL_FLOAT, 0, 2);
+            if (m_vao->isCreated()) m_vao->release();
+            m_vbo->release();
+        }
+        if (!m_glOk) qWarning("VideoWidget: GL shader init failed, drawing with QPainter: %s", qPrintable(m_prog->log()));
+    }
+    void paintGL() override {
+        const QRectF area(QPointF(0, 0), QSizeF(size()));
+        QPainter p(this);
+        const auto& f = m_host->frame();
+        if (m_glOk && f) {
+            const qreal dpr = devicePixelRatioF();
+            const QRectF vr = m_host->videoRect(area.size());
+            p.beginNativePainting();
+            if (m_texDirty || !m_tex) {
+                if (!m_tex || m_texW != f->width || m_texH != f->height) {
+                    delete m_tex;
+                    m_tex = new QOpenGLTexture(QOpenGLTexture::Target2D);
+                    m_tex->setSize(f->width, f->height);
+                    m_tex->setFormat(QOpenGLTexture::RGBA8_UNorm);
+                    m_tex->setMipLevels(1);
+                    m_tex->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8);
+                    m_texW = f->width;
+                    m_texH = f->height;
+                }
+                m_tex->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8, f->rgba.data());
+                m_texDirty = false;
+            }
+            const auto filt = m_host->smooth() ? QOpenGLTexture::Linear : QOpenGLTexture::Nearest;
+            m_tex->setMinMagFilters(filt, filt);
+            glClearColor(0.04f, 0.04f, 0.05f, 1.f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glViewport(0, 0, int(width() * dpr), int(height() * dpr));
+            m_prog->bind();
+            const float rx = float(vr.x() / width()) * 2.f - 1.f, ry = 1.f - float(vr.bottom() / height()) * 2.f;
+            m_prog->setUniformValue("rect", rx, ry, float(vr.width() / width()) * 2.f, float(vr.height() / height()) * 2.f);
+            m_prog->setUniformValue("tex", 0);
+            m_tex->bind(0);
+            if (m_vao->isCreated()) m_vao->bind();
+            else {
+                m_vbo->bind();
+                m_prog->enableAttributeArray(0);
+                m_prog->setAttributeBuffer(0, GL_FLOAT, 0, 2);
+            }
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            if (m_vao->isCreated()) m_vao->release();
+            else m_vbo->release();
+            m_tex->release();
+            m_prog->release();
+            p.endNativePainting();
+        } else {
+            m_host->paintBackgroundRaster(p, area);
+        }
+        m_host->paintOverlays(p, area);
+    }
+
+private:
+    VideoWidget* m_host;
+    bool m_glOk = false, m_texDirty = false;
+    QOpenGLShaderProgram* m_prog = nullptr;
+    QOpenGLTexture* m_tex = nullptr;
+    QOpenGLBuffer* m_vbo = nullptr;
+    QOpenGLVertexArrayObject* m_vao = nullptr;
+    int m_texW = 0, m_texH = 0;
+};
+
+// Raster view: QPainter only (no GL anywhere).
+class VideoRasterView : public QWidget {
+public:
+    explicit VideoRasterView(VideoWidget* host) : QWidget(host), m_host(host) {
+        setAttribute(Qt::WA_OpaquePaintEvent);
+    }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        const QRectF area(QPointF(0, 0), QSizeF(size()));
+        m_host->paintBackgroundRaster(p, area);
+        m_host->paintOverlays(p, area);
+    }
+private:
+    VideoWidget* m_host;
+};
+
+// ------------------------------------------------------------------ VideoWidget
+
+bool VideoWidget::glAvailable() {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    cached = 0;
+    if (qEnvironmentVariableIntValue("LP_NO_GL")) return false;
+    const QString plat = QGuiApplication::platformName();
+    if (plat == "offscreen" || plat == "minimal" || plat == "vnc") return false;
+    QOpenGLContext ctx;
+    if (!ctx.create()) return false;
+    QOffscreenSurface surf;
+    surf.setFormat(ctx.format());
+    surf.create();
+    if (!surf.isValid() || !ctx.makeCurrent(&surf)) return false;
+    ctx.doneCurrent();
+    cached = 1;
+    return true;
+}
+
+VideoWidget::VideoWidget(QWidget* parent) : QWidget(parent) {
     setMinimumSize(320, 180);
     setAcceptDrops(true);
     setFocusPolicy(Qt::ClickFocus);
+    auto* lay = new QVBoxLayout(this);
+    lay->setContentsMargins(0, 0, 0, 0);
+    if (glAvailable()) {
+        m_gl = new VideoGlView(this);
+        m_view = m_gl;
+    } else {
+        qInfo("VideoWidget: OpenGL unavailable (platform %s), using the QPainter renderer", qPrintable(QGuiApplication::platformName()));
+        m_view = new VideoRasterView(this);
+    }
+    m_view->setAcceptDrops(false);
+    lay->addWidget(m_view);
     // Overlay refresh (SCTE countdown) while a badge is active.
     auto* t = new QTimer(this);
     t->setInterval(100);
-    connect(t, &QTimer::timeout, this, [this] { if (m_scteActive) update(); });
+    connect(t, &QTimer::timeout, this, [this] { if (m_scteActive) refresh(); });
     t->start();
-    if (qEnvironmentVariableIntValue("LP_NO_GL")) m_glTried = true;  // forces fallback
 }
 
-VideoWidget::~VideoWidget() {
-    if (m_glOk || m_prog || m_tex) {
-        makeCurrent();
-        delete m_tex; m_tex = nullptr;
-        delete m_prog; m_prog = nullptr;
-        delete m_vbo; m_vbo = nullptr;
-        delete m_vao; m_vao = nullptr;
-        doneCurrent();
-    }
-}
+VideoWidget::~VideoWidget() = default;
 
-void VideoWidget::initializeGL() {
-    if (qEnvironmentVariableIntValue("LP_NO_GL")) { m_glOk = false; return; }
-    initializeOpenGLFunctions();
-    m_prog = new QOpenGLShaderProgram;
-    const bool core = context()->format().profile() == QSurfaceFormat::CoreProfile;
-    const char* hdr = core ? "#version 150\n" : "";
-    const char* vsIn = core ? "in" : "attribute";
-    const char* vsOut = core ? "out" : "varying";
-    const char* fsIn = core ? "in" : "varying";
-    QString vs = QString("%1%2 vec2 pos;\n%3 vec2 uv;\nuniform vec4 rect;\n"
-                         "void main(){ vec2 p = rect.xy + (pos*0.5+0.5)*rect.zw; gl_Position = vec4(p,0.0,1.0); uv = vec2(pos.x*0.5+0.5, 0.5-pos.y*0.5);}\n")
-                     .arg(hdr, vsIn, vsOut);
-    QString fs = QString("%1%2 vec2 uv;\nuniform sampler2D tex;\n%3"
-                         "void main(){ %4 = vec4(texture2D(tex, uv).rgb, 1.0);}\n")
-                     .arg(hdr, fsIn, core ? "out vec4 fragColor;\n#define texture2D texture\n" : "", core ? "fragColor" : "gl_FragColor");
-    m_glOk = m_prog->addShaderFromSourceCode(QOpenGLShader::Vertex, vs) &&
-             m_prog->addShaderFromSourceCode(QOpenGLShader::Fragment, fs);
-    if (m_glOk) {
-        m_prog->bindAttributeLocation("pos", 0);
-        m_glOk = m_prog->link();
-    }
-    if (m_glOk) {
-        static const GLfloat quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
-        m_vao = new QOpenGLVertexArrayObject;
-        if (m_vao->create()) m_vao->bind();
-        m_vbo = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer);
-        m_vbo->create(); m_vbo->bind(); m_vbo->allocate(quad, sizeof(quad));
-        m_prog->enableAttributeArray(0);
-        m_prog->setAttributeBuffer(0, GL_FLOAT, 0, 2);
-        if (m_vao->isCreated()) m_vao->release();
-        m_vbo->release();
-    }
-    if (!m_glOk) qWarning("VideoWidget: GL shader init failed, using QPainter fallback: %s", qPrintable(m_prog->log()));
-}
+bool VideoWidget::usingGl() const { return m_gl && m_gl->glOk(); }
 
-void VideoWidget::resizeGL(int, int) {}
+void VideoWidget::refresh() {
+    if (m_view) m_view->update();
+}
 
 void VideoWidget::setFrame(std::shared_ptr<const lp::VideoFrame> f) {
     if (!f || f->width <= 0 || f->height <= 0 || f->rgba.size() < size_t(f->width) * f->height * 4) return;
     m_frame = std::move(f);
-    m_texDirty = true;
-    update();
+    m_imgDirty = true;
+    if (m_gl) m_gl->markDirty();
+    refresh();
 }
 
 void VideoWidget::clear() {
     m_frame.reset();
     m_img = QImage();
-    m_texDirty = false;
+    m_imgDirty = false;
     m_scteActive = false;
-    update();
+    refresh();
 }
 
 QImage VideoWidget::currentImage() const {
@@ -92,73 +222,41 @@ QImage VideoWidget::currentImage() const {
     return QImage(m_frame->rgba.data(), m_frame->width, m_frame->height, m_frame->width * 4, QImage::Format_RGBA8888).copy();
 }
 
-QRectF VideoWidget::videoRect() const {
-    if (!m_frame) return rect();
-    double ar = double(m_frame->width) / m_frame->height;
-    // Display aspect: use coded->display ratio from the RGBA buffer (core already applied SAR when scaling).
-    double w = width(), h = height();
+QRectF VideoWidget::videoRect(const QSizeF& area) const {
+    if (!m_frame) return QRectF(QPointF(0, 0), area);
+    // display aspect = width * SAR / height (anamorphic sources, e.g. 1440x1080 with SAR 4:3 -> 16:9)
+    const double sar = (m_frame->sar > 0.01 && m_frame->sar < 100) ? m_frame->sar : 1.0;
+    const double ar = double(m_frame->width) * sar / m_frame->height;
+    const double w = area.width(), h = area.height();
     double vw = w, vh = w / ar;
-    if (vh > h) { vh = h; vw = h * ar; }
+    if (vh > h) {
+        vh = h;
+        vw = h * ar;
+    }
     return QRectF((w - vw) / 2, (h - vh) / 2, vw, vh);
 }
 
-void VideoWidget::paintGL() {
-    const qreal dpr = devicePixelRatioF();
-    const QRectF vr = videoRect();
-    bool drewGl = false;
-    QPainter p(this);
-    if (m_glOk && m_frame) {
-        p.beginNativePainting();
-        if (m_texDirty || !m_tex) {
-            if (!m_tex || m_texW != m_frame->width || m_texH != m_frame->height) {
-                delete m_tex;
-                m_tex = new QOpenGLTexture(QOpenGLTexture::Target2D);
-                m_tex->setSize(m_frame->width, m_frame->height);
-                m_tex->setFormat(QOpenGLTexture::RGBA8_UNorm);
-                m_tex->setMipLevels(1);
-                m_tex->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8);
-                m_texW = m_frame->width; m_texH = m_frame->height;
-            }
-            m_tex->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8, m_frame->rgba.data());
-            m_texDirty = false;
-        }
-        m_tex->setMinMagFilters(m_smooth ? QOpenGLTexture::Linear : QOpenGLTexture::Nearest,
-                                m_smooth ? QOpenGLTexture::Linear : QOpenGLTexture::Nearest);
-        glClearColor(0.04f, 0.04f, 0.05f, 1.f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        glViewport(0, 0, int(width() * dpr), int(height() * dpr));
-        m_prog->bind();
-        const float rx = float(vr.x() / width()) * 2.f - 1.f, ry = 1.f - float(vr.bottom() / height()) * 2.f;
-        m_prog->setUniformValue("rect", rx, ry, float(vr.width() / width()) * 2.f, float(vr.height() / height()) * 2.f);
-        m_prog->setUniformValue("tex", 0);
-        m_tex->bind(0);
-        if (m_vao->isCreated()) m_vao->bind();
-        else { m_vbo->bind(); m_prog->enableAttributeArray(0); m_prog->setAttributeBuffer(0, GL_FLOAT, 0, 2); }
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        if (m_vao->isCreated()) m_vao->release(); else m_vbo->release();
-        m_tex->release();
-        m_prog->release();
-        p.endNativePainting();
-        drewGl = true;
+void VideoWidget::paintBackgroundRaster(QPainter& p, const QRectF& area) {
+    p.fillRect(area, QColor(10, 10, 13));
+    if (!m_frame) return;
+    if (m_imgDirty || m_img.isNull()) {
+        m_img = QImage(m_frame->rgba.data(), m_frame->width, m_frame->height, m_frame->width * 4, QImage::Format_RGBA8888).copy();
+        m_imgDirty = false;
     }
-    if (!drewGl) {
-        p.fillRect(rect(), QColor(10, 10, 13));
-        if (m_frame) {
-            if (m_texDirty || m_img.isNull()) {
-                m_img = QImage(m_frame->rgba.data(), m_frame->width, m_frame->height, m_frame->width * 4, QImage::Format_RGBA8888).copy();
-                m_texDirty = false;
-            }
-            p.setRenderHint(QPainter::SmoothPixmapTransform, m_smooth);
-            p.drawImage(vr, m_img);
-        }
-    }
+    p.setRenderHint(QPainter::SmoothPixmapTransform, m_smooth);
+    p.drawImage(videoRect(area.size()), m_img);
+}
+
+void VideoWidget::paintOverlays(QPainter& p, const QRectF& area) {
     p.setRenderHint(QPainter::Antialiasing, true);
     if (!m_frame) {
         p.setPen(QColor(120, 125, 135));
-        QFont f = font(); f.setPointSizeF(f.pointSizeF() * 1.4); p.setFont(f);
-        p.drawText(rect(), Qt::AlignCenter, m_message.isEmpty() ? tr("No source\nOpen a file, drop one here, or enter a URL") : m_message);
+        QFont f = font();
+        f.setPointSizeF(f.pointSizeF() * 1.4);
+        p.setFont(f);
+        p.drawText(area, Qt::AlignCenter, m_message.isEmpty() ? tr("No source\nOpen a file, drop one here, or enter a URL") : m_message);
     } else {
-        drawOverlays(p, vr);
+        drawOverlays(p, videoRect(area.size()));
     }
 }
 
@@ -176,7 +274,7 @@ void VideoWidget::scte35Event(bool out, double durSec, const QString& text) {
     m_scteDur = durSec;
     m_scteText = text;
     m_scteClock.restart();
-    update();
+    refresh();
 }
 
 void VideoWidget::drawOverlays(QPainter& p, const QRectF& vr) {

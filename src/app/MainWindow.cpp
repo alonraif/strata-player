@@ -89,7 +89,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(m_recorder, &RecorderPanel::stopRequested, this, &MainWindow::toggleRecord);
     connect(m_report, &ReportView::refreshRequested, this, &MainWindow::refreshReport);
     connect(m_tabs, &QTabWidget::currentChanged, this, [this](int) { if (m_tabs->currentWidget() == m_report) refreshReport(); });
-    connect(m_meters, &AudioMetersPanel::resetLoudnessRequested, this, [] {});
+    connect(m_meters, &AudioMetersPanel::resetLoudnessRequested, this, [this] { m_bridge->player().resetLoudness(); });
 
     m_defaultState = saveState(kLayoutVersion);
     restoreLayout();

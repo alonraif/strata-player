@@ -8,7 +8,9 @@ extern "C" {
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 }
+#include <chrono>
 #include <cmath>
+#include <random>
 #include <filesystem>
 #include <string>
 
@@ -26,9 +28,16 @@ struct MediaSpec {
     int gop = 12;
 };
 
+// Unique per process: ctest -j runs every test case in its own process, concurrently.
 inline std::filesystem::path tempDir() {
-    auto d = std::filesystem::temp_directory_path() / "lp_core_tests";
-    std::filesystem::create_directories(d);
+    static const std::filesystem::path d = [] {
+        std::random_device rd;
+        const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+        auto p = std::filesystem::temp_directory_path() /
+                 ("lp_core_tests_" + std::to_string(rd()) + "_" + std::to_string(tick & 0xFFFFFF));
+        std::filesystem::create_directories(p);
+        return p;
+    }();
     return d;
 }
 

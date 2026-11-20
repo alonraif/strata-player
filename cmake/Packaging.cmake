@@ -58,14 +58,14 @@ if(UNIX AND NOT APPLE)
 
   # Bundled FFmpeg shared libraries (symlinks preserved).
   if(LP_BUNDLE_FFMPEG_DIR)
-    # Only the libraries the app links (not avfilter/avdevice/postproc: they drag in libass etc.).
+    # Only the libraries the app links (avfilter for bwdif/yadif; not avdevice). The source-built FFmpeg has no libass.
     # Symlinks are preserved; permissions made executable so rpm/ldconfig treat them as normal shared objects.
     install(DIRECTORY ${LP_BUNDLE_FFMPEG_DIR}/lib/
             DESTINATION lib
             FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
             FILES_MATCHING
               PATTERN "libavcodec.so*" PATTERN "libavformat.so*" PATTERN "libavutil.so*"
-              PATTERN "libswscale.so*" PATTERN "libswresample.so*"
+              PATTERN "libswscale.so*" PATTERN "libswresample.so*" PATTERN "libavfilter.so*" PATTERN "libpostproc.so*"
               PATTERN "librist.so*" PATTERN "libebur128.so*"
               PATTERN "pkgconfig" EXCLUDE)
   endif()
@@ -115,7 +115,7 @@ if(UNIX AND NOT APPLE)
   set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${_deb_arch}")
   set(CPACK_DEBIAN_PACKAGE_SECTION "video")
   set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)            # needs dpkg-dev in the builder
-  set(_deb_deps "libqt6widgets6, libqt6multimedia6, libqt6concurrent6, libqt6gui6, libqt6core6, qt6-qpa-plugins, libavformat60 (>= 7:6.1), libavcodec60, libavutil58, libswscale7, libswresample4, libebur128-1")
+  set(_deb_deps "libqt6widgets6, libqt6multimedia6, libqt6concurrent6, libqt6gui6, libqt6core6, qt6-qpa-plugins, libavformat60 (>= 7:6.1), libavcodec60, libavfilter9, libavutil58, libswscale7, libswresample4, libebur128-1")
   if(LP_DEB_DEPENDS_EXTRA)
     string(APPEND _deb_deps ", ${LP_DEB_DEPENDS_EXTRA}")
   endif()

@@ -1,6 +1,8 @@
 #include <QApplication>
+#include <QClipboard>
 #include <QCommandLineParser>
 #include <QPalette>
+#include <QPointer>
 #include <QPixmap>
 #include <QSurfaceFormat>
 #include <QOpenGLWidget>
@@ -66,11 +68,19 @@ int main(int argc, char** argv) {
     QCommandLineOption noHw("no-hwaccel", "Disable hardware decoding for the opened URL.");
     QCommandLineOption tab("tab", "Initial tab index (0 player, 1 TS, 2 graphs, 3 report).", "n");
     QCommandLineOption record("record-dir", "Start recording into this directory once the source is opened.", "dir");
-    cli.addOptions({shot, quitAfter, noHw, tab, record});
+    QCommandLineOption selftestMw("selftest-multiwindow", "Self test: open a 2nd window on the same source, close it after 3 s, quit 2 s later.");
+    selftestMw.setFlags(QCommandLineOption::HiddenFromHelp);
+    QCommandLineOption selftestPolish("selftest-polish", "Self test: snapshot (file + clipboard), session save/load round trip, shortcuts dialog; arg = output dir.", "dir");
+    selftestPolish.setFlags(QCommandLineOption::HiddenFromHelp);
+    cli.addOptions({shot, quitAfter, noHw, tab, record, selftestMw, selftestPolish});
     cli.addPositionalArgument("url", "File or URL to open", "[url]");
     cli.process(app);
 
-    MainWindow w;
+    // Heap-allocated so it can be closed independently of other windows (File > New window);
+    // the app quits when the last window closes (default quitOnLastWindowClosed).
+    QPointer<MainWindow> wp(new MainWindow);
+    wp->setAttribute(Qt::WA_DeleteOnClose);
+    MainWindow& w = *wp;
     w.show();
     if (cli.isSet(tab)) w.setCurrentTab(cli.value(tab).toInt());
     const QStringList pos = cli.positionalArguments();
@@ -80,14 +90,43 @@ int main(int argc, char** argv) {
         w.openSource(pos.first(), &o);
         if (cli.isSet(record)) {
             const QString dir = cli.value(record);
-            QTimer::singleShot(2000, &w, [&w, dir] { w.startRecordingTo(dir); });
+            QTimer::singleShot(2000, &w, [wp, dir] { if (wp) wp->startRecordingTo(dir); });
         }
+    }
+    if (cli.isSet(selftestPolish)) {
+        const QString dir = cli.value(selftestPolish);
+        QTimer::singleShot(2500, &app, [wp, dir] {
+            if (!wp) return;
+            const bool a = wp->snapshot(false);
+            const bool b = wp->snapshot(true);
+            QString err;
+            const bool c = wp->saveSessionTo(dir + "/test.lpsession", &err);
+            const bool d = wp->loadSessionFrom(dir + "/test.lpsession", &err);
+            qInfo("selftest-polish: snapshot=%d clipboard=%d (clip image %dx%d) sessionSave=%d sessionLoad=%d %s", a, b,
+                  QApplication::clipboard()->image().width(), QApplication::clipboard()->image().height(), c, d, qPrintable(err));
+            QTimer::singleShot(0, wp, [wp, dir] { wp->showShortcuts(); });
+        });
+        QTimer::singleShot(3500, &app, [dir] {
+            for (QWidget* t : QApplication::topLevelWidgets())
+                if (t->isVisible() && t->inherits("ShortcutsDialog")) { t->grab().save(dir + "/shortcuts.png"); t->close(); }
+        });
+    }
+    if (cli.isSet(selftestMw)) {
+        const QString src = pos.value(0);
+        QTimer::singleShot(1000, &app, [wp, src] {
+            if (!wp) return;
+            MainWindow* w2 = wp->newWindow();
+            if (!src.isEmpty()) w2->openSource(src);
+            QTimer::singleShot(3000, w2, [w2] { w2->close(); });   // w2 deleted on close
+        });
+        QTimer::singleShot(6000, &app, [] { QApplication::quit(); });
     }
     if (cli.isSet(quitAfter) || cli.isSet(shot)) {
         double sec = cli.isSet(quitAfter) ? cli.value(quitAfter).toDouble() : 3.0;
         const QString file = cli.value(shot);
-        QTimer::singleShot(int(sec * 1000), &app, [&app, &w, file] {
-            if (!file.isEmpty()) {
+        QTimer::singleShot(int(sec * 1000), &app, [&app, wp, file] {
+            if (!file.isEmpty() && wp) {
+                MainWindow& w = *wp;
                 QPixmap pm = w.grab();
                 if (!pm.save(file)) qWarning("failed to save screenshot to %s", qPrintable(file));
                 if (auto* gl = w.findChild<QOpenGLWidget*>()) {
@@ -98,5 +137,11 @@ int main(int argc, char** argv) {
             app.quit();
         });
     }
-    return app.exec();
+    const int rc = app.exec();
+    // Windows still open at quit (e.g. via QApplication::quit()): destroy them while the QApplication is
+    // alive so every Player joins its threads before static teardown.
+    const auto tops = QApplication::topLevelWidgets();
+    for (QWidget* t : tops)
+        if (qobject_cast<MainWindow*>(t)) delete t;
+    return rc;
 }

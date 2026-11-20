@@ -3,6 +3,10 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QClipboard>
+#include <QDateTime>
+#include <QDir>
+#include <QPointer>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDesktopServices>
@@ -21,11 +25,13 @@
 #include <QSettings>
 #include <QSlider>
 #include <QStatusBar>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QTabWidget>
 #include <QToolBar>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <cmath>
 #include "AudioMetersPanel.h"
 #include "EventLogView.h"
@@ -36,7 +42,10 @@
 #include "RecorderPanel.h"
 #include "ReportView.h"
 #include "ScopesPanel.h"
+#include "SessionManager.h"
 #include "SettingsDialog.h"
+#include "ShortcutsDialog.h"
+#include "SnapshotExporter.h"
 #include "TimelineWidget.h"
 #include "TsAnalyzerView.h"
 #include "VideoWidget.h"
@@ -238,6 +247,9 @@ void MainWindow::buildToolbar() {
     m_bridge->setVolume(m_volume->value() / 100.f);
     tb->addWidget(m_volume);
     tb->addSeparator();
+    m_actSnap = tb->addAction(style()->standardIcon(QStyle::SP_DialogSaveButton), tr("Snapshot"), this, [this] { snapshot(false); });
+    m_actSnap->setShortcut(Qt::Key_S);
+    m_actSnap->setToolTip(tr("Save current frame as PNG (S)"));
     tb->addAction(style()->standardIcon(QStyle::SP_FileDialogDetailedView), tr("Settings"), this, [this] {
         SettingsDialog d(this);
         connect(&d, &SettingsDialog::changed, this, &MainWindow::applySettings);
@@ -252,6 +264,15 @@ void MainWindow::buildMenus() {
     mf->addAction(tr("Open URL..."), QKeySequence(Qt::CTRL | Qt::Key_L), this, &MainWindow::openUrlDialog);
     m_recentMenu = mf->addMenu(tr("Recent"));
     rebuildRecentMenu();
+    m_actReopen = mf->addAction(tr("Reopen last source"), this, &MainWindow::reopenLastSource);
+    {
+        QString u; bool hw;
+        m_actReopen->setEnabled(SessionManager::lastSource(u, hw));
+    }
+    mf->addSeparator();
+    mf->addAction(tr("New window"), QKeySequence::New, this, [this] { newWindow(); });
+    mf->addAction(tr("Save session..."), QKeySequence(Qt::CTRL | Qt::Key_S), this, &MainWindow::saveSession);
+    mf->addAction(tr("Open session..."), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O), this, &MainWindow::openSession);
     mf->addSeparator();
     mf->addAction(tr("Export report..."), this, &MainWindow::exportReport);
     mf->addSeparator();
@@ -266,6 +287,14 @@ void MainWindow::buildMenus() {
     mp->addAction(tr("Seek forward 5 s"), QKeySequence(Qt::Key_Right), this, [this] { seekRelative(5); });
     mp->addSeparator();
     mp->addAction(tr("Toggle video fullscreen"), QKeySequence(Qt::Key_F), this, &MainWindow::toggleFullscreen);
+    mp->addSeparator();
+    mp->addAction(m_actSnap);
+    m_actCopyFrame = mp->addAction(tr("Copy frame to clipboard"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C), this, [this] { snapshot(true); });
+    m_actBurnIn = mp->addAction(tr("Snapshot with info burn-in"));
+    m_actBurnIn->setCheckable(true);
+    m_actBurnIn->setChecked(QSettings().value("snapshot/burnIn", true).toBool());
+    connect(m_actBurnIn, &QAction::toggled, this, [](bool b) { QSettings().setValue("snapshot/burnIn", b); });
+    mp->addAction(tr("Snapshot folder..."), this, &MainWindow::chooseSnapshotDir);
 
     auto* mr = menuBar()->addMenu(tr("&Record"));
     mr->addAction(tr("Start / stop recording"), QKeySequence(Qt::Key_R), this, &MainWindow::toggleRecord);
@@ -278,8 +307,9 @@ void MainWindow::buildMenus() {
         mv->addAction(ta);
     }
     mv->addSeparator();
-    auto addTog = [&](const QString& t, bool on, auto setter) {
+    auto addTog = [&](const QString& id, const QString& t, bool on, auto setter) {
         QAction* x = mv->addAction(t);
+        m_overlayActs[id] = x;
         x->setCheckable(true);
         QSettings s;
         bool v = s.value("overlay/" + t, on).toBool();
@@ -287,12 +317,12 @@ void MainWindow::buildMenus() {
         setter(v);
         connect(x, &QAction::toggled, this, [setter, t](bool b) { QSettings().setValue("overlay/" + t, b); setter(b); });
     };
-    addTog(tr("Overlay: timecode"), true, [this](bool b) { m_video->setShowTimecode(b); });
-    addTog(tr("Overlay: SCTE-35 badge"), true, [this](bool b) { m_video->setShowScte(b); });
-    addTog(tr("Overlay: captions"), true, [this](bool b) { m_video->setShowCaptions(b); });
-    addTog(tr("Overlay: format"), true, [this](bool b) { m_video->setShowFormat(b); });
-    addTog(tr("Safe areas"), false, [this](bool b) { m_video->setSafeArea(b); });
-    addTog(tr("Center cross"), false, [this](bool b) { m_video->setCenterCross(b); });
+    addTog("timecode", tr("Overlay: timecode"), true, [this](bool b) { m_video->setShowTimecode(b); });
+    addTog("scte", tr("Overlay: SCTE-35 badge"), true, [this](bool b) { m_video->setShowScte(b); });
+    addTog("captions", tr("Overlay: captions"), true, [this](bool b) { m_video->setShowCaptions(b); });
+    addTog("format", tr("Overlay: format"), true, [this](bool b) { m_video->setShowFormat(b); });
+    addTog("safeAreas", tr("Safe areas"), false, [this](bool b) { m_video->setSafeArea(b); });
+    addTog("centerCross", tr("Center cross"), false, [this](bool b) { m_video->setCenterCross(b); });
     mv->addSeparator();
     const char* names[] = {"Player", "TS analyzer", "Graphs", "Report"};
     for (int i = 0; i < 4; ++i) {
@@ -302,6 +332,7 @@ void MainWindow::buildMenus() {
     mv->addAction(tr("Reset layout"), this, &MainWindow::resetLayout);
 
     auto* mh = menuBar()->addMenu(tr("&Help"));
+    mh->addAction(tr("Keyboard shortcuts"), QKeySequence(Qt::Key_F1), this, &MainWindow::showShortcuts);
     mh->addAction(tr("About LiveU Player"), this, &MainWindow::showAbout)->setMenuRole(QAction::AboutRole);
 }
 
@@ -409,6 +440,8 @@ void MainWindow::openSource(const QString& urlIn, const lp::OpenOptions* optsIn)
     m_live = true;
     m_paused = false;
     m_currentUrl = url;
+    m_openHwaccel = o.hwaccel;
+    m_formatLine.clear();
     m_video->setMessage(tr("Opening %1 ...").arg(url));
     m_video->setFormatText({});
     addHistory(url);
@@ -543,6 +576,7 @@ void MainWindow::onInfo(const lp::MediaInfo& info) {
                 f += QString(" | %1 %2ch %3k").arg(QString::fromStdString(a.codecName)).arg(a.channels).arg(a.sampleRate / 1000.0, 0, 'f', 1);
                 break;
             }
+        m_formatLine = f;
         m_video->setFormatText(f);
         break;
     }
@@ -701,6 +735,7 @@ void MainWindow::showAbout() {
 
 void MainWindow::closeEvent(QCloseEvent* e) {
     saveLayout();
+    if (!m_currentUrl.isEmpty()) SessionManager::rememberLastSource(m_currentUrl, m_openHwaccel);
     if (m_bridge->recordingStatus().active) m_bridge->stopRecording();
     m_bridge->close();
     QMainWindow::closeEvent(e);
@@ -719,4 +754,134 @@ void MainWindow::dropEvent(QDropEvent* e) {
         openSource(e->mimeData()->text().trimmed());
         e->acceptProposedAction();
     }
+}
+
+// ---- polish: snapshots ------------------------------------------------------------------------
+
+bool MainWindow::snapshot(bool toClipboard) {
+    const std::shared_ptr<const lp::VideoFrame> f = m_video->frame();
+    if (!f || f->width <= 0) {
+        statusBar()->showMessage(tr("No frame to capture"), 4000);
+        return false;
+    }
+    SnapshotInfo info;
+    info.source = m_currentUrl;
+    info.formatLine = m_formatLine;
+    info.scteState = m_video->scteStateText();
+    const bool burn = m_actBurnIn->isChecked();
+    const QImage img = SnapshotExporter::render(*f, info, burn);
+    if (img.isNull()) { statusBar()->showMessage(tr("Snapshot failed"), 4000); return false; }
+    if (toClipboard) {
+        QApplication::clipboard()->setImage(img);
+        statusBar()->showMessage(tr("Frame copied to clipboard (%1x%2)").arg(img.width()).arg(img.height()), 5000);
+        return true;
+    }
+    QSettings st;
+    QString dir = st.value("snapshot/dir", SnapshotExporter::defaultDir()).toString();
+    if (!QDir().mkpath(dir)) dir = SnapshotExporter::defaultDir();
+    const QString path = SnapshotExporter::uniquePath(dir, SnapshotExporter::autoFileName(*f, m_currentUrl));
+    if (!img.save(path, "PNG")) {
+        statusBar()->showMessage(tr("Could not write %1").arg(QDir::toNativeSeparators(path)), 8000);
+        return false;
+    }
+    statusBar()->showMessage(tr("Snapshot saved: %1").arg(QDir::toNativeSeparators(path)), 8000);
+    return true;
+}
+
+void MainWindow::chooseSnapshotDir() {
+    QSettings st;
+    const QString cur = st.value("snapshot/dir", SnapshotExporter::defaultDir()).toString();
+    const QString d = QFileDialog::getExistingDirectory(this, tr("Snapshot folder"), cur);
+    if (!d.isEmpty()) st.setValue("snapshot/dir", d);
+}
+
+// ---- polish: sessions -------------------------------------------------------------------------
+
+void MainWindow::saveSession() {
+    QSettings st;
+    const QString start = QDir(st.value("lastDir", QDir::homePath()).toString()).filePath("session.lpsession");
+    QString f = QFileDialog::getSaveFileName(this, tr("Save session"), start, tr("LiveU Player session (*.lpsession)"));
+    if (f.isEmpty()) return;
+    if (!f.endsWith(".lpsession", Qt::CaseInsensitive)) f += ".lpsession";
+    QString err;
+    if (saveSessionTo(f, &err)) statusBar()->showMessage(tr("Session saved: %1").arg(QDir::toNativeSeparators(f)), 6000);
+    else QMessageBox::warning(this, tr("Save session"), err);
+}
+
+bool MainWindow::saveSessionTo(const QString& f, QString* err) {
+    SessionData d;
+    d.source = m_currentUrl;
+    d.hwaccel = m_openHwaccel;
+    d.geometry = saveGeometry();
+    d.dockState = m_fullscreenVideo ? m_preFsState : saveState(kLayoutVersion);
+    d.layoutVersion = kLayoutVersion;
+    d.tab = m_tabs->currentIndex();
+    for (auto it = m_overlayActs.begin(); it != m_overlayActs.end(); ++it) d.overlays[it.key()] = it.value()->isChecked();
+    d.recorderDir = m_recorder->dir();
+    d.recorderSplitMB = m_recorder->splitMB();
+    d.recorderPreroll = m_recorder->preroll();
+    return SessionManager::save(f, d, err);
+}
+
+bool MainWindow::loadSessionFrom(const QString& f, QString* err) {
+    SessionData d;
+    if (!SessionManager::load(f, d, err)) return false;
+    applySession(d);
+    return true;
+}
+
+void MainWindow::openSession() {
+    QSettings st;
+    const QString f = QFileDialog::getOpenFileName(this, tr("Open session"), st.value("lastDir").toString(),
+                                                   tr("LiveU Player session (*.lpsession);;All files (*)"));
+    if (f.isEmpty()) return;
+    QString err;
+    if (!loadSessionFrom(f, &err)) {
+        QMessageBox::warning(this, tr("Open session"), tr("Could not read session: %1").arg(err));
+        return;
+    }
+    statusBar()->showMessage(tr("Session loaded: %1").arg(QDir::toNativeSeparators(f)), 6000);
+}
+
+void MainWindow::applySession(const SessionData& d) {
+    if (m_fullscreenVideo) toggleFullscreen();
+    if (!d.geometry.isEmpty()) restoreGeometry(d.geometry);
+    if (!d.dockState.isEmpty() && d.layoutVersion == kLayoutVersion) restoreState(d.dockState, kLayoutVersion);
+    for (auto it = d.overlays.begin(); it != d.overlays.end(); ++it)
+        if (QAction* a = m_overlayActs.value(it.key())) a->setChecked(it.value());
+    m_recorder->applySettings(d.recorderDir, d.recorderSplitMB, d.recorderPreroll);
+    m_tabs->setCurrentIndex(std::clamp(d.tab, 0, m_tabs->count() - 1));
+    if (!d.source.isEmpty()) {
+        lp::OpenOptions o;
+        o.hwaccel = d.hwaccel;
+        o.prerollSeconds = SettingsDialog::prerollSeconds();
+        o.openTimeoutSec = SettingsDialog::openTimeout();
+        openSource(d.source, &o);
+    }
+}
+
+void MainWindow::reopenLastSource() {
+    QString u; bool hw = true;
+    if (!SessionManager::lastSource(u, hw)) return;
+    lp::OpenOptions o;
+    o.hwaccel = hw;
+    o.prerollSeconds = SettingsDialog::prerollSeconds();
+    o.openTimeoutSec = SettingsDialog::openTimeout();
+    openSource(u, &o);
+}
+
+// ---- polish: multi-window / help --------------------------------------------------------------
+
+MainWindow* MainWindow::newWindow() {
+    // Each window owns its PlayerBridge/Player (child QObject); WA_DeleteOnClose joins its threads when closed.
+    auto* w = new MainWindow;
+    w->setAttribute(Qt::WA_DeleteOnClose);
+    w->move(pos() + QPoint(40, 40));
+    w->show();
+    return w;
+}
+
+void MainWindow::showShortcuts() {
+    ShortcutsDialog d(this);
+    d.exec();
 }

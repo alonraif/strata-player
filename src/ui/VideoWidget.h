@@ -41,6 +41,8 @@ public:
     bool centerCross() const { return m_cross; }
     bool usingGl() const;
     QImage currentImage() const;
+    // Human readable current SCTE-35 state ("SCTE-35 OUT 30s, 12.4s left"), empty if no cue is active.
+    QString scteStateText() const;
 
     // --- used by the child views
     static bool glAvailable();                 // probes once per process

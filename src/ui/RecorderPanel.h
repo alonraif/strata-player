@@ -17,6 +17,10 @@ public:
     void setPrerollSeconds(double s);
     void setSourceActive(bool active);   // enables Start when a source is open
     bool isRecording() const { return m_recording; }
+    QString dir() const;
+    int splitMB() const;
+    bool preroll() const;
+    void applySettings(const QString& dir, int splitMB, bool preroll);   // session restore
 signals:
     void startRequested();
     void stopRequested();

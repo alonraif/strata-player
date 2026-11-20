@@ -222,6 +222,21 @@ QImage VideoWidget::currentImage() const {
     return QImage(m_frame->rgba.data(), m_frame->width, m_frame->height, m_frame->width * 4, QImage::Format_RGBA8888).copy();
 }
 
+QString VideoWidget::scteStateText() const {
+    if (!m_scteActive) return {};
+    const double el = m_scteClock.elapsed() / 1000.0;
+    QString t = m_scteText.isEmpty() ? tr("RETURN") : m_scteText;
+    if (m_scteOut) {
+        if (m_scteDur > 0) {
+            const double rem = m_scteDur - el;
+            if (rem <= 0) return {};
+            return QString("SCTE-35 OUT %1 (%2 s left of %3 s)").arg(t).arg(rem, 0, 'f', 1).arg(m_scteDur, 0, 'f', 1);
+        }
+        return QString("SCTE-35 OUT %1").arg(t);
+    }
+    return el > 6 ? QString() : QString("SCTE-35 %1").arg(t);
+}
+
 QRectF VideoWidget::videoRect(const QSizeF& area) const {
     if (!m_frame) return QRectF(QPointF(0, 0), area);
     // display aspect = width * SAR / height (anamorphic sources, e.g. 1440x1080 with SAR 4:3 -> 16:9)

@@ -2,6 +2,7 @@
 #include <QMainWindow>
 #include <QByteArray>
 #include <QStringList>
+#include <QMap>
 #include <vector>
 #include "core/Player.h"
 
@@ -15,6 +16,8 @@ class QAction;
 class QComboBox;
 class QDockWidget;
 class QLabel;
+class QMenu;
+struct SessionData;
 class QSlider;
 class QTabWidget;
 class QToolButton;
@@ -33,6 +36,11 @@ public:
     void openSource(const QString& url, const lp::OpenOptions* opts = nullptr);
     void setCurrentTab(int i);
     void startRecordingTo(const QString& dir);   // used by --record-dir (automated testing)
+    bool snapshot(bool toClipboard);             // S / toolbar; also used by self tests
+    bool saveSessionTo(const QString& path, QString* err = nullptr);
+    bool loadSessionFrom(const QString& path, QString* err = nullptr);
+    void showShortcuts();
+    MainWindow* newWindow();                     // independent window with its own Player
 
 protected:
     void closeEvent(QCloseEvent*) override;
@@ -67,6 +75,13 @@ private:
     void updateTransportUi();
     void applySettings();
 
+    // polish: snapshots, sessions, help
+    void chooseSnapshotDir();
+    void saveSession();
+    void openSession();
+    void applySession(const SessionData& d);
+    void reopenLastSource();
+
     // bridge slots
     void onState(int state, const QString& msg);
     void onInfo(const lp::MediaInfo& info);
@@ -99,6 +114,11 @@ private:
     QLabel *m_posLabel, *m_durLabel;
     QMenu* m_recentMenu = nullptr;
     QLabel *m_stBitrate, *m_stFrames, *m_stSync, *m_stHw, *m_stMsg;
+
+    QAction *m_actSnap = nullptr, *m_actCopyFrame = nullptr, *m_actBurnIn = nullptr, *m_actReopen = nullptr;
+    QMap<QString, QAction*> m_overlayActs;   // stable id -> View menu toggle
+    QString m_formatLine;                    // "1920x1080 25 fps | h264 ..." (also used by snapshot burn-in)
+    bool m_openHwaccel = true;
 
     QByteArray m_defaultState;
     bool m_fullscreenVideo = false;

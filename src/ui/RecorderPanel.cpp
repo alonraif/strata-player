@@ -92,6 +92,15 @@ lp::RecordOptions RecorderPanel::options() const {
     return o;
 }
 
+QString RecorderPanel::dir() const { return m_dir->text(); }
+int RecorderPanel::splitMB() const { return m_split->currentData().toInt(); }
+bool RecorderPanel::preroll() const { return m_preroll->isChecked(); }
+void RecorderPanel::applySettings(const QString& dir, int splitMB, bool preroll) {
+    if (!dir.isEmpty()) m_dir->setText(dir);
+    m_split->setCurrentIndex(qMax(0, m_split->findData(splitMB)));
+    m_preroll->setChecked(preroll);
+}
+
 void RecorderPanel::setPrerollSeconds(double s) {
     m_preroll->setText(s > 0 ? tr("Include pre-roll (%1 s)").arg(s, 0, 'f', 0) : tr("Include pre-roll (disabled in settings)"));
     m_preroll->setEnabled(s > 0);

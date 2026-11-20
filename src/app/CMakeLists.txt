@@ -16,3 +16,12 @@ set_target_properties(liveu-player PROPERTIES
 if(NOT APPLE AND NOT WIN32)
   set_target_properties(liveu-player PROPERTIES OUTPUT_NAME liveu-player)
 endif()
+
+# Windows: embed the application icon + version info in the .exe
+if(WIN32)
+  set(LP_ICO "${CMAKE_SOURCE_DIR}/packaging/icons/LiveUPlayer.ico")
+  file(TO_CMAKE_PATH "${LP_ICO}" LP_ICO)
+  set(LP_RC "${CMAKE_CURRENT_BINARY_DIR}/liveu-player.rc")
+  file(WRITE ${LP_RC} "IDI_ICON1 ICON \"${LP_ICO}\"\n")
+  target_sources(liveu-player PRIVATE ${LP_RC})
+endif()

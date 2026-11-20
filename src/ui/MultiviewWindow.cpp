@@ -1,4 +1,5 @@
 #include "MultiviewWindow.h"
+#include "WindowFit.h"
 #include <QApplication>
 #include <QAbstractSpinBox>
 #include <QAction>
@@ -58,7 +59,8 @@ double cpuSeconds() {
 MultiviewWindow::MultiviewWindow(QWidget* parent) : QWidget(parent, Qt::Window) {
     setWindowTitle(tr("LiveU Player - Multiviewer"));
     setAccessibleName(tr("Multiviewer"));
-    resize(1600, 960);
+    resize(WindowFit::defaultSize(screen(), QSize(1600, 960)));
+    WindowFit::install(this);
     auto* v = new QVBoxLayout(this);
     v->setContentsMargins(0, 0, 0, 0);
     v->setSpacing(0);

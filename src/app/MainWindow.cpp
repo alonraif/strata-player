@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "WindowFit.h"
 #include "panel_common.h"
 #include <QAbstractItemView>
 #include <QAbstractSpinBox>
@@ -33,6 +34,7 @@
 #include <functional>
 #include <tuple>
 #include <QStackedWidget>
+#include <QScrollArea>
 #include <QStatusBar>
 #include <QTextEdit>
 #include <QTimer>
@@ -145,7 +147,7 @@ QString trDetail(const lp::Tr101290Counters& c, bool p1) {
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     setWindowTitle(QStringLiteral("LiveU Player"));
     setAcceptDrops(true);
-    resize(1500, 920);
+    resize(WindowFit::defaultSize(screen(), QSize(1500, 920)));
 #ifdef Q_OS_MACOS
     setUnifiedTitleAndToolBarOnMac(true);
 #endif
@@ -193,9 +195,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(m_meters, &AudioMetersPanel::resetLoudnessRequested, this, [this] { m_bridge->player().resetLoudness(); });
 
     QSettings s;
-    if (s.contains("window/geometry")) restoreGeometry(s.value("window/geometry").toByteArray());
+    const bool restored = s.contains("window/geometry") && restoreGeometry(s.value("window/geometry").toByteArray());
     const QString saved = m_ws->savedCurrent();
     setWorkspace(m_ws->contains(saved) ? saved : QStringLiteral("watch"));
+    // Geometry may come from another (bigger) display, or the default may exceed a small laptop screen:
+    // keep the whole window, title bar to bottom edge, inside the area not covered by menu bar / Dock / taskbar.
+    WindowFit::clampToScreen(this, !restored);
+    WindowFit::install(this);
     {   // preferences window: every change applies immediately
         auto& nb = SettingsDialog::notifier();
         connect(&nb, &SettingsNotifier::changed, this, &MainWindow::applySettings);
@@ -229,12 +235,42 @@ MainWindow::~MainWindow() {
 
 // ---- construction -------------------------------------------------------------------------------
 
+namespace {
+// A stack whose size hints follow the visible page only. QStackedWidget reports the largest minimum of ALL
+// pages, so the dense TS analyzer / Graphs pages would force a huge window even in the Watch workspace.
+class CurrentPageStack : public QStackedWidget {
+public:
+    CurrentPageStack() {
+        connect(this, &QStackedWidget::currentChanged, this, [this] { updateGeometry(); });
+    }
+    QSize sizeHint() const override { return currentWidget() ? currentWidget()->sizeHint() : QStackedWidget::sizeHint(); }
+    QSize minimumSizeHint() const override {
+        return currentWidget() ? currentWidget()->minimumSizeHint() : QStackedWidget::minimumSizeHint();
+    }
+};
+
+// Dense pages scroll instead of imposing their full minimum on the window (small laptop screens).
+QScrollArea* scrollPage(QWidget* page) {
+    auto* sa = new QScrollArea;
+    sa->setWidget(page);
+    sa->setWidgetResizable(true);
+    sa->setFrameShape(QFrame::NoFrame);
+    sa->setAutoFillBackground(true);
+    sa->setBackgroundRole(QPalette::Window);
+    sa->viewport()->setAutoFillBackground(true);
+    sa->viewport()->setBackgroundRole(QPalette::Window);
+    sa->setMinimumSize(320, 200);
+    return sa;
+}
+} // namespace
+
 void MainWindow::buildUi() {
-    m_pages = new QStackedWidget;
+    m_pages = new CurrentPageStack;
     // Player page: the video surface with the transport HUD floating over it.
     m_video = new VideoWidget;
     m_video->setAcceptDrops(false);          // the window handles drops (with the drop overlay)
     m_video->setEmptyStateEnabled(true);
+    m_video->setMinimumSize(320, 180);   // docks may squeeze the video, but never make it vanish
     m_video->setRecentSources(QSettings().value("history").toStringList());
     m_hud = new TransportHud(m_video);
     m_hud->setVolume(m_volume);
@@ -243,8 +279,8 @@ void MainWindow::buildUi() {
     m_ts = new TsAnalyzerView;
     m_graphs = new GraphsView;
     m_report = new ReportView;
-    m_pages->addWidget(m_ts);
-    m_pages->addWidget(m_graphs);
+    m_pages->addWidget(scrollPage(m_ts));
+    m_pages->addWidget(scrollPage(m_graphs));
     m_pages->addWidget(m_report);
     for (QWidget* pg : {static_cast<QWidget*>(m_ts), static_cast<QWidget*>(m_graphs)}) {   // opaque gutters (see buildDocks)
         pg->setAutoFillBackground(true);

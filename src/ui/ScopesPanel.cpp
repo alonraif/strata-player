@@ -756,6 +756,10 @@ ScopesPanel::~ScopesPanel() {
     if (d && d->watcher) d->watcher->waitForFinished();
 }
 
+// Slots are added/removed by width in resizeEvent, so the minimum is one slot. Summing the minimums of
+// all visible slots would pin the dock at 3 slots (~1300 px) and the window could never become narrow enough to drop one.
+QSize ScopesPanel::minimumSizeHint() const { return {300, QWidget::minimumSizeHint().height()}; }
+
 void ScopesPanel::resizeEvent(QResizeEvent* e) {
     QWidget::resizeEvent(e);
     const int n = width() < 500 ? 1 : width() < 900 ? 2 : 3;

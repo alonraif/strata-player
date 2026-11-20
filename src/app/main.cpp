@@ -20,6 +20,9 @@ public:
 };
 } // namespace
 #include <QTimer>
+#include <QScreen>
+#include <QDockWidget>
+#include <functional>
 #include "MainWindow.h"
 #include "DialogSelfTest.h"
 #include "MultiviewWindow.h"
@@ -74,7 +77,9 @@ int main(int argc, char** argv) {
     wsResetOpt.setFlags(QCommandLineOption::HiddenFromHelp);
     QCommandLineOption hudOpt("hud-visible", "Keep the transport HUD visible (no auto-hide), e.g. for screenshots.");
     hudOpt.setFlags(QCommandLineOption::HiddenFromHelp);
-    cli.addOptions({wsOpt, wsResetOpt, hudOpt, themeOpt, shot, quitAfter, noHw, tab, record, selftestMw, selftestPolish, selftestDialogs, selftestMv, mvMode, mvSeconds, mvOut});
+    QCommandLineOption selftestFit("selftest-fit", "Self test: print each workspace's minimum window size and whether it fits the screen's available area.");
+    selftestFit.setFlags(QCommandLineOption::HiddenFromHelp);
+    cli.addOptions({wsOpt, wsResetOpt, hudOpt, themeOpt, shot, quitAfter, noHw, tab, record, selftestMw, selftestPolish, selftestDialogs, selftestMv, mvMode, mvSeconds, mvOut, selftestFit});
     cli.addPositionalArgument("url", "File or URL to open", "[url]");
     cli.process(app);
 
@@ -114,6 +119,48 @@ int main(int argc, char** argv) {
             const QString dir = cli.value(record);
             QTimer::singleShot(2000, &w, [wp, dir] { if (wp) wp->startRecordingTo(dir); });
         }
+    }
+    if (cli.isSet(selftestFit)) {
+        QTimer::singleShot(1500, &app, [wp] {
+            if (!wp) return;
+            const QRect avail = wp->screen()->availableGeometry();
+            const QRect frame = wp->frameGeometry();
+            int bad = 0;
+            for (const char* ws : {"watch", "analyze", "audio", "ts"}) {
+                wp->setWorkspace(QString::fromLatin1(ws));
+                wp->resetWorkspace();
+                QCoreApplication::processEvents();
+                const QSize m = wp->minimumSizeHint().expandedTo(wp->minimumSize());
+                const bool fits = m.width() <= avail.width() && m.height() + 32 <= avail.height();
+                bad += !fits;
+                qInfo("selftest-fit: %-8s min %dx%d  %s", ws, m.width(), m.height(), fits ? "fits" : "TOO BIG");
+                if (qEnvironmentVariableIsSet("LP_FIT_DEBUG")) {
+                    for (QDockWidget* d : wp->findChildren<QDockWidget*>())
+                        if (d->isVisible()) {
+                            const QSize dm = d->minimumSizeHint().expandedTo(d->minimumSize());
+                            qInfo("    dock %-14s min %dx%d", qPrintable(d->windowTitle()), dm.width(), dm.height());
+                            std::function<void(QWidget*, int)> walk = [&](QWidget* w, int depth) {
+                                for (QWidget* c : w->findChildren<QWidget*>(QString(), Qt::FindDirectChildrenOnly)) {
+                                    if (!c->isVisible()) continue;
+                                    const QSize cm = c->minimumSizeHint().expandedTo(c->minimumSize());
+                                    if (cm.height() >= 60 || cm.width() >= 200)
+                                        qInfo("    %*s%s %s min %dx%d", depth * 2, "", c->metaObject()->className(),
+                                              qPrintable(c->objectName()), cm.width(), cm.height());
+                                    if (depth < 5) walk(c, depth + 1);
+                                }
+                            };
+                            walk(d, 1);
+                        }
+                    QWidget* c = wp->centralWidget();
+                    const QSize cm = c->minimumSizeHint().expandedTo(c->minimumSize());
+                    qInfo("    central min %dx%d", cm.width(), cm.height());
+                }
+            }
+            const bool inside = avail.contains(wp->frameGeometry());
+            qInfo("selftest-fit: avail %dx%d+%d+%d frame %dx%d+%d+%d -> %s", avail.width(), avail.height(), avail.x(), avail.y(),
+                  frame.width(), frame.height(), frame.x(), frame.y(), inside ? "inside" : "OUTSIDE");
+            QCoreApplication::exit(bad || !inside ? 1 : 0);
+        });
     }
     if (cli.isSet(selftestPolish)) {
         const QString dir = cli.value(selftestPolish);

@@ -13,6 +13,7 @@ public:
     void clear();
 protected:
     void resizeEvent(QResizeEvent*) override;
+    QSize minimumSizeHint() const override;
 private:
     struct Impl;
     std::unique_ptr<Impl> d;

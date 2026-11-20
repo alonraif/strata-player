@@ -11,6 +11,8 @@ public:
     ~ScopesPanel() override;
     void updateFrame(std::shared_ptr<const lp::VideoFrame> f);
     void clear();
+protected:
+    void resizeEvent(QResizeEvent*) override;
 private:
     struct Impl;
     std::unique_ptr<Impl> d;

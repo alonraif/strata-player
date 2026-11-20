@@ -1,7 +1,9 @@
 #pragma once
-// One multiviewer tile: its own PlayerBridge/Player, a VideoWidget, a small source bar, an info line
-// (TC | codec res fps | bitrate | state), mini audio bars and a per-tile sync offset.
-// Border: blue = selected (audible), red = SCTE-35 OUT (tally).
+// One multiviewer tile: its own PlayerBridge/Player and a VideoWidget with painted overlays (lower-third
+// source label, state chip, tally / SCTE-35 OUT / audible / REC badges, mini audio bars), hover-only
+// controls (more menu, sync offset), an empty-tile drop target and a slim footer info line
+// (TC | codec res fps | bitrate | drops | REC).
+// Border: accent = selected (audible), red = SCTE-35 OUT or PGM, green = PVW (tally mode).
 #include <QElapsedTimer>
 #include <QFrame>
 #include <QString>
@@ -11,14 +13,18 @@
 class PlayerBridge;
 class VideoWidget;
 class QLabel;
-class QLineEdit;
-class QToolButton;
+class QMenu;
+class QPainter;
 class QDoubleSpinBox;
-class AudioBars;
+class QTimer;
+class IconButton;
+class EmptyState;
+class PaintProxy;
 
 class MultiviewTile : public QFrame {
     Q_OBJECT
 public:
+    enum class Tally { None, Pvw, Pgm };
     explicit MultiviewTile(int index, QWidget* parent = nullptr);
     ~MultiviewTile() override;
 
@@ -41,6 +47,14 @@ public:
     bool selected() const { return m_selected; }
     void setAudible(bool a);
     void setSyncControlsVisible(bool v);
+    void setTally(Tally t);
+    Tally tally() const { return m_tally; }
+    // Re-paint the overlay widgets (and hover controls) of this tile into `p`, positioned relative to `ref`
+    // (used to compose screenshots, because grabbing a GL framebuffer covers child widgets).
+    void paintOverlaysInto(QPainter& p, QWidget* ref);
+    QString displayName() const;       // short source name ("clip.ts", "srt://host:port"), empty if none
+    bool hasScteOut() const { return m_scteOut; }
+    void showOpenUrlPopover();
 
     // sync alignment data
     double startTime() const;          // first video pts (stream timeline), NaN if unknown
@@ -63,6 +77,9 @@ protected:
     void mousePressEvent(QMouseEvent* e) override;
     void contextMenuEvent(QContextMenuEvent* e) override;
     void resizeEvent(QResizeEvent* e) override;
+    bool eventFilter(QObject* o, QEvent* e) override;
+    void dragEnterEvent(QDragEnterEvent* e) override;
+    void dropEvent(QDropEvent* e) override;
 
 private:
     void onState(int state, const QString& msg);
@@ -71,6 +88,12 @@ private:
     void onStats(const lp::PlayerStats& s);
     void updateBorder();
     void updateInfoLine();
+    void layoutStage();
+    void updateHover();
+    void paintOverlay(QPainter& p, const QRectF& r);
+    void showMenu(const QPoint& globalPos);
+    QMenu* buildMenu();
+    void updateOffsetVisibility();
     void browse();
     void toggleRecord();
     void showInspector();
@@ -79,14 +102,18 @@ private:
     int m_index;
     PlayerBridge* m_bridge = nullptr;
     VideoWidget* m_video = nullptr;
-    QLineEdit* m_src = nullptr;
-    QToolButton* m_openBtn = nullptr;
-    QLabel* m_name = nullptr;
-    QLabel* m_stateTag = nullptr;
+    QWidget* m_stage = nullptr;
+    PaintProxy* m_overlay = nullptr;
+    EmptyState* m_empty = nullptr;
+    IconButton* m_more = nullptr;
     QLabel* m_infoLine = nullptr;
-    AudioBars* m_bars = nullptr;
     QDoubleSpinBox* m_offset = nullptr;
-    QWidget* m_offsetBox = nullptr;
+    QTimer* m_hoverTimer = nullptr;
+    std::vector<float> m_peakDb;
+    QString m_infoFull;
+    QString m_tooltipUrl;
+    Tally m_tally = Tally::None;
+    bool m_hover = false, m_syncVisible = false, m_menuOpen = false, m_haveFrame = false;
 
     QString m_url;
     lp::MediaInfo m_info;

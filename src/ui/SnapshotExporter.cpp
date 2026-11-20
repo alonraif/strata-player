@@ -1,4 +1,5 @@
 #include "SnapshotExporter.h"
+#include "theme/Theme.h"
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -8,6 +9,7 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <cmath>
+#include "theme/Theme.h"
 
 namespace {
 QString sanitize(QString s) {
@@ -99,23 +101,23 @@ QImage SnapshotExporter::render(const lp::VideoFrame& f, const SnapshotInfo& inf
     const int px = std::max(11, img.height() / 42);
     QPainter p(&img);
     p.setRenderHint(QPainter::TextAntialiasing);
-    QFont font("Menlo");
-    font.setStyleHint(QFont::Monospace);
+    QFont font = Theme::font(Theme::FontRole::Mono);
     font.setPixelSize(px);
     p.setFont(font);
     const QFontMetrics fm(font);
     const int pad = px / 2, lh = fm.height();
     const int stripH = std::min(img.height(), lh * int(lines.size()) + pad * 2);
     const QRect strip(0, img.height() - stripH, img.width(), stripH);
-    p.fillRect(strip, QColor(0, 0, 0, 185));
+    p.fillRect(strip, Theme::scrim(0.73));
+    const Theme::Tokens& pt = Theme::plotTokens();   // burnt into the image: always the dark "on video" set
     int y = strip.top() + pad + fm.ascent();
     for (int i = 0; i < lines.size(); ++i) {
         const bool scte = (i == lines.size() - 1) && !info.scteState.isEmpty();
-        p.setPen(i == 0 ? QColor(130, 190, 255) : QColor(235, 235, 235));
+        p.setPen(i == 0 ? pt.accentFg : Theme::onVideo());
         const QString t = fm.elidedText(lines[i], Qt::ElideMiddle, img.width() - pad * 2);
         p.drawText(pad, y, t);
         if (scte) { // highlight the SCTE-35 part in red
-            p.setPen(QColor(255, 110, 100));
+            p.setPen(pt.err);
             const int off = fm.horizontalAdvance(QString("captured %1    ").arg(capture));
             p.drawText(pad + off, y, fm.elidedText(info.scteState, Qt::ElideRight, std::max(10, img.width() - pad * 2 - off)));
         }

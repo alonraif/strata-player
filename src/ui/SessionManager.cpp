@@ -14,6 +14,7 @@ QJsonObject SessionData::toJson() const {
     o["dock_state"] = QString::fromLatin1(dockState.toBase64());
     o["layout_version"] = layoutVersion;
     o["tab"] = tab;
+    if (!workspace.isEmpty()) o["workspace"] = workspace;
     QJsonObject ov;
     for (auto it = overlays.begin(); it != overlays.end(); ++it) ov[it.key()] = it.value();
     o["overlays"] = ov;
@@ -30,6 +31,7 @@ bool SessionData::fromJson(const QJsonObject& o, SessionData& s) {
     s.dockState = QByteArray::fromBase64(o.value("dock_state").toString().toLatin1());
     s.layoutVersion = o.value("layout_version").toInt();
     s.tab = o.value("tab").toInt();
+    s.workspace = o.value("workspace").toString();
     const QJsonObject ov = o.value("overlays").toObject();
     for (auto it = ov.begin(); it != ov.end(); ++it) s.overlays[it.key()] = it.value().toBool();
     const QJsonObject r = o.value("recorder").toObject();

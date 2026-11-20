@@ -3,7 +3,9 @@
 #include <memory>
 #include "core/Frames.h"
 
-
+// Three graph cards (bitrate, GOP structure, video frame interval). Each card has a title/unit/legend header,
+// hover crosshair + value readout, a per-graph export menu (PNG / CSV of the underlying series) and a painted
+// empty state. The bitrate window (30 s ... All) is a Segmented in the bitrate card header.
 class GraphsView : public QWidget {
     Q_OBJECT
 public:
@@ -16,4 +18,3 @@ private:
     struct Impl;
     std::unique_ptr<Impl> d;
 };
-

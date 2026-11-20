@@ -15,6 +15,9 @@ public:
     void setPosition(double pts);
     void setDuration(double seconds); // NaN = live
     void clear();
+    // "Hide empty tracks" (persisted in QSettings ui/timelineHideEmpty; also in the right-click menu).
+    void setHideEmptyTracks(bool on);
+    bool hideEmptyTracks() const;
     QSize sizeHint() const override;
     QSize minimumSizeHint() const override;
 signals:
@@ -26,6 +29,10 @@ protected:
     void mouseReleaseEvent(QMouseEvent*) override;
     void wheelEvent(QWheelEvent*) override;
     void leaveEvent(QEvent*) override;
+    void keyPressEvent(QKeyEvent*) override;
+    void focusInEvent(QFocusEvent*) override;
+    void focusOutEvent(QFocusEvent*) override;
+    void contextMenuEvent(QContextMenuEvent*) override;
     bool event(QEvent*) override;
 private:
     struct Impl;

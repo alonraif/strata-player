@@ -13,76 +13,48 @@
 #include <cmath>
 #include <functional>
 #include "analysis/Events.h"
+#include "theme/Format.h"
+#include "theme/Theme.h"
 
 namespace panel {
 
-inline QFont monoFont(double pointDelta = 0) {
-    QFont f = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    double base = QGuiApplication::font().pointSizeF();
-    if (base <= 0) base = 10;
-    f.setPointSizeF(std::max(6.0, base + pointDelta));
-    return f;
-}
-inline QFont uiFont(double pointDelta = 0) {
-    QFont f = QGuiApplication::font();
-    double base = f.pointSizeF();
-    if (base <= 0) base = 10;
-    f.setPointSizeF(std::max(6.0, base + pointDelta));
-    return f;
-}
+// Fonts and colours come from the design system (src/ui/theme/Theme.h); these thin wrappers keep the
+// existing panel call sites compiling and make every panel follow the active theme. `pointDelta` is in points.
+inline QFont monoFont(double pointDelta = 0) { return Theme::font(Theme::FontRole::Mono, pointDelta); }
+inline QFont uiFont(double pointDelta = 0) { return Theme::font(Theme::FontRole::Body, pointDelta); }
 
-inline QColor cGreen()  { return QColor(0x3f, 0xc1, 0x6c); }
-inline QColor cAmber()  { return QColor(0xf0, 0xb4, 0x29); }
-inline QColor cRed()    { return QColor(0xe5, 0x48, 0x4d); }
-inline QColor cCoral()  { return QColor(0xff, 0x7a, 0x5c); }
-inline QColor cBlue()   { return QColor(0x4c, 0x8d, 0xf6); }
-inline QColor cCyan()   { return QColor(0x2d, 0xc4, 0xd6); }
-inline QColor cPurple() { return QColor(0xa7, 0x7b, 0xf0); }
-inline QColor cGray()   { return QColor(0x8b, 0x93, 0x9e); }
-inline QColor plotBg()  { return QColor(0x0d, 0x10, 0x14); }
+inline QColor cGreen()  { return Theme::tok().ok; }
+inline QColor cAmber()  { return Theme::tok().warn; }
+inline QColor cRed()    { return Theme::tok().err; }
+inline QColor cCoral()  { return Theme::tok().scte; }
+inline QColor cBlue()   { return Theme::tok().seriesVideo; }
+inline QColor cCyan()   { return Theme::tok().cyan; }
+inline QColor cPurple() { return Theme::tok().purple; }
+inline QColor cGray()   { return Theme::tok().gray; }
+inline QColor plotBg()  { return Theme::tok().plotBg; }
 
 inline QColor blend(const QColor& a, const QColor& b, double t) {
     return QColor::fromRgbF(a.redF() * (1 - t) + b.redF() * t, a.greenF() * (1 - t) + b.greenF() * t,
                             a.blueF() * (1 - t) + b.blueF() * t, a.alphaF() * (1 - t) + b.alphaF() * t);
 }
-inline QColor textDim(const QPalette& p) { return blend(p.color(QPalette::WindowText), p.color(QPalette::Window), 0.45); }
-inline QColor gridColor(const QPalette& p) { return blend(p.color(QPalette::WindowText), p.color(QPalette::Window), 0.85); }
+// Secondary text / grid lines on chrome surfaces (the palette argument is kept for source compatibility).
+inline QColor textDim(const QPalette&) { return Theme::tok().fgMuted; }
+inline QColor gridColor(const QPalette&) { return Theme::tok().strokeStrong; }
 
-inline QColor typeColor(lp::EventType t) {
-    using T = lp::EventType;
-    switch (t) {
-    case T::Info: return cGray();
-    case T::Warning: return cAmber();
-    case T::Error: return cRed();
-    case T::Scte35: return cCoral();
-    case T::Timecode: return cCyan();
-    case T::Caption: return cGreen();
-    case T::Hdr: return cPurple();
-    case T::Afd: return QColor(0x4f, 0xd1, 0xb0);
-    case T::TsError: return QColor(0xff, 0x5d, 0x6c);
-    case T::StreamChange: return cBlue();
-    case T::Recording: return QColor(0xf0, 0x6e, 0xb4);
-    }
-    return cGray();
+// Coloured text via the Theme QSS hook QLabel[tone="ok"|"warn"|"err"|"info"|"muted"]; empty = default colour.
+// Re-polishes only when the tone actually changes (cheap to call every update).
+inline void setTone(QWidget* w, const char* tone) {
+    const QVariant want = (tone && *tone) ? QVariant(QString::fromLatin1(tone)) : QVariant();
+    if (w->property("tone") == want) return;
+    w->setProperty("tone", want);
+    Theme::repolish(w);
 }
 
-// h:mm:ss[.t] / m:ss[.t]
-inline QString fmtTime(double s, int decimals = 0) {
-    if (std::isnan(s) || std::isinf(s)) return QStringLiteral("--:--");
-    bool neg = s < 0;
-    if (neg) s = -s;
-    double scale = std::pow(10.0, decimals);
-    s = std::floor(s * scale + 0.5) / scale;
-    long long whole = (long long)s;
-    int h = int(whole / 3600), m = int((whole / 60) % 60), sec = int(whole % 60);
-    QString r;
-    if (h > 0) r = QString("%1:%2:%3").arg(h).arg(m, 2, 10, QChar('0')).arg(sec, 2, 10, QChar('0'));
-    else r = QString("%1:%2").arg(m).arg(sec, 2, 10, QChar('0'));
-    if (decimals > 0) r += QString(".%1").arg(int(std::llround((s - double(whole)) * scale)), decimals, 10, QChar('0'));
-    return neg ? "-" + r : r;
-}
+inline QColor typeColor(lp::EventType t) { return Theme::instance().typeColor(t); }
 
-inline QString fmtMbps(double bps, int dec = 2) { return QString::number(bps / 1e6, 'f', dec); }
+// h:mm:ss[.t] / m:ss[.t]  (see Format::time)
+inline QString fmtTime(double s, int decimals = 0) { return Format::time(s, decimals); }
+inline QString fmtMbps(double bps, int dec = 2) { return Format::mbps(bps, dec); }
 
 // Generic painting surface; avoids moc for tiny internal widgets.
 class Canvas : public QWidget {
@@ -180,6 +152,6 @@ inline ScteInfo parseScte(const lp::AnalysisEvent& e) {
     return s;
 }
 
-inline QString fmtDur(double d) { return std::isnan(d) ? QStringLiteral("-") : QString::number(d, 'f', 2) + " s"; }
+inline QString fmtDur(double d) { return Format::seconds(d, 2); }
 
 } // namespace panel

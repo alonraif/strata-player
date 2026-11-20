@@ -12,7 +12,7 @@ RUN dnf -y install dnf-plugins-core epel-release && dnf config-manager --set-ena
       gcc-toolset-13-gcc gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils make cmake ninja-build pkgconf-pkg-config \
       git rsync file which patchelf xz bzip2 tar wget curl rpm-build rpmdevtools \
       nasm yasm meson python3-pip \
-      qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtmultimedia-devel qt6-qtbase-gui \
+      qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtmultimedia-devel qt6-qtsvg-devel qt6-qtbase-gui \
       mesa-libGL-devel vulkan-headers libxkbcommon-devel \
       json-devel gtest-devel gmock-devel \
       srt-devel libvpx-devel opus-devel lame-devel libvorbis-devel freetype-devel zlib-devel \

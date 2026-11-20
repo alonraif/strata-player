@@ -26,3 +26,17 @@ foreach(tool ${LP_TEST_TOOLS})
   add_executable(${name} ${tool})
   target_link_libraries(${name} PRIVATE lpcore)
 endforeach()
+
+# UI design-system tests (Format + Theme tokens): tests/unit/ui_*.cpp. The sources are compiled in directly
+# (no GUI library target exists); Theme needs QtWidgets but tokensFor()/contrastRatio() need no QApplication.
+file(GLOB LP_UI_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/unit/ui_*.cpp)
+if(LP_UI_TEST_SRC AND LP_BUILD_GUI)
+  find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
+  add_executable(lp_ui_tests ${LP_UI_TEST_SRC}
+    ${CMAKE_SOURCE_DIR}/src/ui/theme/Format.cpp ${CMAKE_SOURCE_DIR}/src/ui/StreamUrl.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui/theme/Theme.cpp ${CMAKE_SOURCE_DIR}/src/ui/theme/Theme.h)
+  set_target_properties(lp_ui_tests PROPERTIES AUTOMOC ON)
+  target_include_directories(lp_ui_tests PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/ui)
+  target_link_libraries(lp_ui_tests PRIVATE lpanalysis Qt6::Widgets GTest::gtest_main)
+  gtest_discover_tests(lp_ui_tests DISCOVERY_TIMEOUT 60)
+endif()

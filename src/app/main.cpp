@@ -1,7 +1,6 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QCommandLineParser>
-#include <QPalette>
 #include <QPointer>
 #include <QPixmap>
 #include <QSurfaceFormat>
@@ -22,31 +21,10 @@ public:
 } // namespace
 #include <QTimer>
 #include "MainWindow.h"
+#include "DialogSelfTest.h"
 #include "MultiviewWindow.h"
-
-static void applyDarkPalette(QApplication& app) {
-    app.setStyle(new AppStyle(QStyleFactory::create("Fusion")));
-    QPalette p;
-    const QColor bg(30, 32, 36), base(24, 26, 30), text(224, 227, 232), accent(61, 139, 253);
-    p.setColor(QPalette::Window, bg);
-    p.setColor(QPalette::WindowText, text);
-    p.setColor(QPalette::Base, base);
-    p.setColor(QPalette::AlternateBase, QColor(34, 37, 42));
-    p.setColor(QPalette::ToolTipBase, QColor(50, 53, 60));
-    p.setColor(QPalette::ToolTipText, text);
-    p.setColor(QPalette::Text, text);
-    p.setColor(QPalette::Button, QColor(45, 48, 55));
-    p.setColor(QPalette::ButtonText, text);
-    p.setColor(QPalette::BrightText, Qt::red);
-    p.setColor(QPalette::Link, accent);
-    p.setColor(QPalette::Highlight, accent);
-    p.setColor(QPalette::HighlightedText, Qt::white);
-    p.setColor(QPalette::PlaceholderText, QColor(120, 125, 135));
-    p.setColor(QPalette::Disabled, QPalette::Text, QColor(110, 114, 122));
-    p.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(110, 114, 122));
-    p.setColor(QPalette::Disabled, QPalette::WindowText, QColor(110, 114, 122));
-    app.setPalette(p);
-}
+#include "theme/Theme.h"
+#include <QIcon>
 
 int main(int argc, char** argv) {
     QSurfaceFormat fmt = QSurfaceFormat::defaultFormat();
@@ -58,7 +36,11 @@ int main(int argc, char** argv) {
     QCoreApplication::setApplicationName("LiveU Player");
     QCoreApplication::setApplicationVersion("0.1.0");
     QApplication app(argc, argv);
-    applyDarkPalette(app);
+    // Fusion (+ click-to-jump sliders) is the base; Theme supplies the palette, fonts and app-wide QSS.
+    app.setStyle(new AppStyle(QStyleFactory::create("Fusion")));
+    app.setWindowIcon(QIcon(QStringLiteral(":/app/liveu-player.png")));
+    Theme::registerFonts();
+    app.setFont(Theme::font(Theme::FontRole::Body));
 
     QCommandLineParser cli;
     cli.setApplicationDescription("LiveU Player - video player and analyzer");
@@ -73,6 +55,8 @@ int main(int argc, char** argv) {
     selftestMw.setFlags(QCommandLineOption::HiddenFromHelp);
     QCommandLineOption selftestPolish("selftest-polish", "Self test: snapshot (file + clipboard), session save/load round trip, shortcuts dialog; arg = output dir.", "dir");
     selftestPolish.setFlags(QCommandLineOption::HiddenFromHelp);
+    QCommandLineOption selftestDialogs("selftest-dialogs", "Self test: open every dialog / the command palette, save PNG grabs to this dir, quit.", "dir");
+    selftestDialogs.setFlags(QCommandLineOption::HiddenFromHelp);
     QCommandLineOption selftestMv("selftest-multiview", "Self test: multiviewer with the positional URLs (up to 4), synced by start; "
                                   "prints per-tile stats and sync spread, saves a composed screenshot, quits.");
     selftestMv.setFlags(QCommandLineOption::HiddenFromHelp);
@@ -82,9 +66,22 @@ int main(int argc, char** argv) {
     mvSeconds.setFlags(QCommandLineOption::HiddenFromHelp);
     QCommandLineOption mvOut("mv-out", "Multiviewer self test screenshot path.", "png", "multiview.png");
     mvOut.setFlags(QCommandLineOption::HiddenFromHelp);
-    cli.addOptions({shot, quitAfter, noHw, tab, record, selftestMw, selftestPolish, selftestMv, mvMode, mvSeconds, mvOut});
+    QCommandLineOption themeOpt("theme", "UI theme for this run (not saved): dark | light | system.", "mode");
+    themeOpt.setFlags(QCommandLineOption::HiddenFromHelp);
+    QCommandLineOption wsOpt("workspace", "Initial workspace for this run: watch | analyze | audio | ts.", "id");
+    wsOpt.setFlags(QCommandLineOption::HiddenFromHelp);
+    QCommandLineOption wsResetOpt("workspace-reset", "Rebuild the initial workspace from its preset (deterministic screenshots).");
+    wsResetOpt.setFlags(QCommandLineOption::HiddenFromHelp);
+    QCommandLineOption hudOpt("hud-visible", "Keep the transport HUD visible (no auto-hide), e.g. for screenshots.");
+    hudOpt.setFlags(QCommandLineOption::HiddenFromHelp);
+    cli.addOptions({wsOpt, wsResetOpt, hudOpt, themeOpt, shot, quitAfter, noHw, tab, record, selftestMw, selftestPolish, selftestDialogs, selftestMv, mvMode, mvSeconds, mvOut});
     cli.addPositionalArgument("url", "File or URL to open", "[url]");
     cli.process(app);
+
+    // Theme: saved choice (QSettings "ui/theme"), overridable per run with --theme.
+    Theme::instance().setMode(cli.isSet(themeOpt) ? Theme::modeFromString(cli.value(themeOpt), Theme::savedMode())
+                                                  : Theme::savedMode(),
+                              /*persist=*/false);
 
     if (cli.isSet(selftestMv)) {
         auto* mv = new MultiviewWindow;
@@ -104,7 +101,10 @@ int main(int argc, char** argv) {
     wp->setAttribute(Qt::WA_DeleteOnClose);
     MainWindow& w = *wp;
     w.show();
+    if (cli.isSet(wsOpt)) w.setWorkspace(cli.value(wsOpt));
+    if (cli.isSet(wsResetOpt)) w.resetWorkspace();
     if (cli.isSet(tab)) w.setCurrentTab(cli.value(tab).toInt());
+    if (cli.isSet(hudOpt)) w.setHudPinned(true);
     const QStringList pos = cli.positionalArguments();
     if (!pos.isEmpty()) {
         lp::OpenOptions o;
@@ -132,6 +132,10 @@ int main(int argc, char** argv) {
             for (QWidget* t : QApplication::topLevelWidgets())
                 if (t->isVisible() && t->inherits("ShortcutsDialog")) { t->grab().save(dir + "/shortcuts.png"); t->close(); }
         });
+    }
+    if (cli.isSet(selftestDialogs)) {
+        const QString dir = cli.value(selftestDialogs);
+        QTimer::singleShot(800, &app, [wp, dir] { if (wp) runDialogSelfTest(wp, dir); });
     }
     if (cli.isSet(selftestMw)) {
         const QString src = pos.value(0);

@@ -196,7 +196,7 @@ int cmdRecord(const Args& a) {
         std::cerr << "error: " << (openErr.empty() ? "open timeout" : openErr) << "\n";
         return 2;
     }
-    std::cout << recordingToJson(rs).dump(2) << "\n";
+    std::cout << recordingToJson(rs).dump(2, ' ', false, json::error_handler_t::replace) << "\n";
     return rs.bytesWritten > 0 ? 0 : 4;
 }
 

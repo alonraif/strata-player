@@ -40,6 +40,10 @@ struct OpenOptions {
     bool decodeVideo = true;         // false: demux + analyze only (fast probe of events)
     bool decodeAudio = true;
     bool convertRgba = true;         // false: skip RGBA conversion (headless)
+    // Deinterlace the RGBA picture with libavfilter bwdif (one output frame per input frame):
+    // -1 auto = only frames flagged interlaced, 0 off, 1 force every frame. Needs convertRgba; the
+    // scope image (VideoFrame::scope) and all metadata always come from the original decoded frame.
+    int deinterlace = -1;
     double prerollSeconds = 60.0;    // raw recorder ring buffer length (0 disables)
     double openTimeoutSec = 10.0;
     // Live network sources: when the input ends or errors, emit Warning "input lost, reconnecting",
@@ -65,6 +69,8 @@ struct RecordingStatus {
     uint64_t bytesWritten = 0;       // total across splits
     double seconds = 0;
     int fileCount = 0;
+    uint64_t droppedBytes = 0;       // data lost because the disk could not keep up (writer backlog full)
+    uint64_t droppedPackets = 0;     // ... as whole TS packets (raw) / AVPackets (remux)
 };
 
 struct PlayerStats {
@@ -103,6 +109,7 @@ public:
     void setPaused(bool paused);
     bool seek(double seconds);               // files only
     void setVolume(float v);
+    void setDeinterlace(int mode);           // -1 auto, 0 off, 1 force; applies from the next frame
 
     bool startRecording(const RecordOptions& opts, std::string* error = nullptr);
     void stopRecording();
@@ -128,5 +135,11 @@ bool probe(const std::string& url, MediaInfo& out, std::string* error = nullptr,
 
 // Library versions / build configuration string for the About box and reports.
 std::string ffmpegVersionInfo();
+
+// URL with credentials masked, for window titles, logs, reports and events:
+// user:pass@ -> user:***@, sensitive query values (passphrase, streamid, key, token, password, auth,
+// secret, sig...) -> ***, and the RTMP stream key (path after the application name) -> ***.
+// Everything lp:: emits (error events, MediaInfo::container.url) is already redacted.
+std::string redactUrl(const std::string& url);
 
 } // namespace lp

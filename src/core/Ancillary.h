@@ -54,6 +54,7 @@ private:
     int64_t anchorFrame_ = 0;
     double anchorPts_ = NAN;
     int64_t lastFrame_ = -1;
+    double lastPts_ = NAN;
     bool emittedFirst_ = false;
     std::string source_;
 };

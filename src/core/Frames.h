@@ -33,6 +33,7 @@ struct VideoFrame {
     char pictType = '?';           // 'I','P','B','S','?'
     bool keyframe = false;
     bool interlaced = false, topFieldFirst = false;
+    bool deinterlaced = false;     // rgba went through the deinterlacer (OpenOptions::deinterlace)
     int64_t packetSize = 0;        // bytes of the coded frame
     std::string timecode;          // "HH:MM:SS:FF" (";" for drop-frame) from SEI/GOP/tmcd, may be empty
     std::string captionText;       // current CC1 caption text (rolled-up lines joined by '\n'), may be empty

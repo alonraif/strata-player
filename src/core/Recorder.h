@@ -58,11 +58,19 @@ private:
     std::atomic<bool> active_{false};
     std::mutex qMutex_;
     std::condition_variable qCv_;
-    std::deque<std::shared_ptr<std::vector<uint8_t>>> queue_;
-    size_t queueBytes_ = 0;
+    struct QItem {
+        std::shared_ptr<std::vector<uint8_t>> data;
+        bool preroll = false; // pre-roll chunks don't count against the live backlog cap
+    };
+    void queueLive(const uint8_t* data, size_t len, double now, bool& warn);
+    size_t findSync(const uint8_t* p, size_t n) const;
+    std::deque<QItem> queue_;
+    size_t liveQueueBytes_ = 0;
     bool stopReq_ = false;
-    uint64_t droppedBytes_ = 0;
-    bool dropWarned_ = false;
+    bool dropping_ = false;
+    std::atomic<uint64_t> droppedBytes_{0};
+    double lastDropWarn_ = 0;
+    std::atomic<int> stride_{188};    // detected TS packet size (188/192/204)
     std::thread writer_;
 
     // writer-thread state
@@ -87,8 +95,11 @@ public:
     ~RemuxRecorder();
     void setEventSink(EventSink sink, std::function<double()> wallclock);
     bool start(const RecordOptions& opts, const std::string& autoBase, std::string* error);
-    // Input thread: every demuxed packet. Starts writing at the next video keyframe.
+    // Input thread: every demuxed packet. Starts writing at the next video keyframe (or any packet if
+    // no keyframe arrives within 5 s).
     void push(AVFormatContext* fmt, const AVPacket* pkt);
+    // Stream layout changed / input reconnected: re-initialise into a new part at the next keyframe.
+    void restartAtNextKeyframe();
     void stop();
     RecordingStatus status() const;
     bool active() const { return active_.load(); }
@@ -112,6 +123,9 @@ private:
     std::atomic<bool> active_{false};
     std::mutex pushMutex_;            // serializes push() (input thread) against start()/stop()
     bool started_ = false;            // input thread: init item sent
+    double armTime_ = 0;
+    std::atomic<uint64_t> droppedPkts_{0}, droppedBytes_{0};
+    double lastDropWarn_ = 0;
     std::vector<int> map_;            // input stream index -> output index (-1 skip)
     int videoIn_ = -1;
     std::mutex qMutex_;
@@ -129,6 +143,10 @@ private:
     std::string base_, ext_;
     RecordOptions opts_;
     uint64_t closedBytes_ = 0;
+    int partsOpened_ = 0;
+    bool waitKey_ = false;            // after a timestamp discontinuity: drop until the next keyframe
+    std::vector<int64_t> lastDts_;    // per output stream, output time base
+    bool restartPart(const std::string& why); // close the current part, continue in a new one
 
     mutable std::mutex statusMutex_;
     RecordingStatus status_;

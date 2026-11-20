@@ -49,6 +49,12 @@ OpenSourceDialog::OpenSourceDialog(QWidget* parent, const QString& initialUrl) :
     m_form->addRow(m_hint);
     m_form->addRow(tr("URL"), m_url);
     m_form->addRow(m_hw);
+    m_deint = new QComboBox;
+    m_deint->addItem(tr("Auto (interlaced frames only)"), -1);
+    m_deint->addItem(tr("Off"), 0);
+    m_deint->addItem(tr("Always"), 1);
+    m_deint->setCurrentIndex(std::max(0, m_deint->findData(SettingsDialog::deinterlace())));
+    m_form->addRow(tr("Deinterlace"), m_deint);
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     m_form->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, this, &QDialog::accept);
@@ -142,6 +148,8 @@ lp::OpenOptions OpenSourceDialog::options() const {
     lp::OpenOptions o;
     o.url = url().toStdString();
     o.hwaccel = m_hw->isChecked();
+    o.deinterlace = m_deint->currentData().toInt();
+    SettingsDialog::setDeinterlace(o.deinterlace);
     o.prerollSeconds = SettingsDialog::prerollSeconds();
     o.openTimeoutSec = SettingsDialog::openTimeout();
     return o;

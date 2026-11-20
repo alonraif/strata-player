@@ -95,3 +95,17 @@ TEST(CoreAudioOutput, NullOutputPacesInRealtime) {
     EXPECT_EQ(fast->write(buf.data(), 4800), 4800u);
     EXPECT_EQ(fast->buffered(), 0.0);
 }
+
+#include "Player.h"
+
+TEST(CoreRedact, MasksCredentials) {
+    EXPECT_EQ(lp::redactUrl("srt://1.2.3.4:9000?mode=caller&passphrase=supersecret123&latency=200"),
+              "srt://1.2.3.4:9000?mode=caller&passphrase=***&latency=200");
+    EXPECT_EQ(lp::redactUrl("srt://h:1?streamid=#!::r=live/x,u=bob,s=abc"), "srt://h:1?streamid=***");
+    EXPECT_EQ(lp::redactUrl("rtmp://a.rtmp.youtube.com/live2/abcd-efgh-ijkl"), "rtmp://a.rtmp.youtube.com/live2/***");
+    EXPECT_EQ(lp::redactUrl("rtmps://host/app"), "rtmps://host/app");
+    EXPECT_EQ(lp::redactUrl("rtsp://admin:hunter2@10.0.0.5/stream1"), "rtsp://admin:***@10.0.0.5/stream1");
+    EXPECT_EQ(lp::redactUrl("https://cdn/x.m3u8?token=abc&foo=1"), "https://cdn/x.m3u8?token=***&foo=1");
+    EXPECT_EQ(lp::redactUrl("udp://239.1.1.1:5000"), "udp://239.1.1.1:5000");
+    EXPECT_EQ(lp::redactUrl("/Users/me/file.ts"), "/Users/me/file.ts");
+}

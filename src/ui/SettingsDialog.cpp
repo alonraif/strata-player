@@ -9,6 +9,8 @@ bool SettingsDialog::hwaccel() { return QSettings().value("settings/hwaccel", tr
 double SettingsDialog::prerollSeconds() { return QSettings().value("settings/preroll", 60.0).toDouble(); }
 double SettingsDialog::openTimeout() { return QSettings().value("settings/openTimeout", 10.0).toDouble(); }
 bool SettingsDialog::smoothScaling() { return QSettings().value("settings/smooth", true).toBool(); }
+int SettingsDialog::deinterlace() { return QSettings().value("settings/deinterlace", -1).toInt(); }
+void SettingsDialog::setDeinterlace(int mode) { QSettings().setValue("settings/deinterlace", mode); }
 
 SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     setWindowTitle(tr("Settings"));

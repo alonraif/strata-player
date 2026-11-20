@@ -47,7 +47,7 @@ InspectorPanel::InspectorPanel(QWidget* parent) : QWidget(parent) {
         QApplication::clipboard()->setText(m_hasInfo ? q(m_info.toText()) : allText());
     });
     connect(bj, &QPushButton::clicked, this, [this] {
-        QApplication::clipboard()->setText(q(m_info.toJson().dump(2)));
+        QApplication::clipboard()->setText(q(m_info.toJson().dump(2, ' ', false, nlohmann::json::error_handler_t::replace)));
     });
     clear();
 }

@@ -84,9 +84,58 @@ void RawRecorder::emit(const std::string& title, const nlohmann::json& data, Eve
     sink_(std::move(ev));
 }
 
+// First TS packet boundary in p (sync byte confirmed one stride later when visible); npos if none.
+size_t RawRecorder::findSync(const uint8_t* p, size_t n) const {
+    const size_t stride = (size_t)stride_.load();
+    for (size_t i = 0; i < n && i < 2 * stride; ++i)
+        if (p[i] == 0x47 && (i + stride >= n || p[i + stride] == 0x47)) return i;
+    return std::string::npos;
+}
+
+// Called with ringMutex_ + qMutex_ held. When the writer backlog is full, drops whole TS packets:
+// finishes the packet in progress, then drops until the backlog has drained to 3/4 and resumes at
+// the next packet boundary, so the file never contains a partial packet.
+void RawRecorder::queueLive(const uint8_t* data, size_t len, double now, bool& warn) {
+    size_t begin = 0, end = len;
+    auto dropRange = [&](size_t n) {
+        droppedBytes_ += n;
+        if (now - lastDropWarn_ > 5.0) {
+            lastDropWarn_ = now;
+            warn = true;
+        }
+    };
+    if (dropping_) {
+        if (liveQueueBytes_ + len > kMaxQueueBytes * 3 / 4) {
+            dropRange(len);
+            return;
+        }
+        const size_t b = findSync(data, len);
+        if (b == std::string::npos) {
+            dropRange(len);
+            return;
+        }
+        dropRange(b);
+        begin = b;
+        dropping_ = false;
+    } else if (liveQueueBytes_ + len > kMaxQueueBytes) {
+        const size_t b = findSync(data, len);
+        end = b == std::string::npos ? 0 : b; // keep the tail of the packet in progress
+        dropRange(len - end);
+        dropping_ = true;
+    }
+    if (end <= begin) return;
+    QItem it;
+    it.data = std::make_shared<std::vector<uint8_t>>(data + begin, data + end);
+    liveQueueBytes_ += end - begin;
+    queue_.push_back(std::move(it));
+    qCv_.notify_one();
+}
+
 void RawRecorder::feed(const uint8_t* data, size_t len) {
     if (!len) return;
     const double now = steadyNow();
+    bool warn = false;
+    {
     std::lock_guard<std::mutex> lk(ringMutex_);
     if (prerollSec_ > 0) {
         if (ring_.empty() || !ring_.back().data || ring_.back().data->size() + len > kChunkBytes || now - ring_.back().t > 0.1 ||
@@ -105,19 +154,14 @@ void RawRecorder::feed(const uint8_t* data, size_t len) {
         }
     }
     if (active_.load()) {
-        auto buf = std::make_shared<std::vector<uint8_t>>(data, data + len);
         std::lock_guard<std::mutex> qk(qMutex_);
-        if (queueBytes_ + len > kMaxQueueBytes) {
-            droppedBytes_ += len;
-            if (!dropWarned_) {
-                dropWarned_ = true;
-                emit("recorder backlog full - dropping data (disk too slow)", {{"dropped_bytes", droppedBytes_}}, EventType::Warning);
-            }
-            return;
-        }
-        queue_.push_back(std::move(buf));
-        queueBytes_ += len;
-        qCv_.notify_one();
+        queueLive(data, len, now, warn);
+    }
+    }
+    if (warn) { // emitted outside the locks: listeners may call back into the player
+        const uint64_t b = droppedBytes_.load();
+        emit("recorder backlog full - dropping data (disk too slow)",
+             {{"dropped_bytes", b}, {"dropped_packets", b / (uint64_t)stride_.load()}}, EventType::Warning);
     }
 }
 
@@ -158,11 +202,13 @@ bool RawRecorder::start(const RecordOptions& opts, const std::string& autoBase, 
     {
         std::lock_guard<std::mutex> qk(qMutex_);
         queue_.clear();
-        queueBytes_ = 0;
+        liveQueueBytes_ = 0;
         stopReq_ = false;
+        dropping_ = false;
         droppedBytes_ = 0;
-        dropWarned_ = false;
+        lastDropWarn_ = 0;
     }
+    stride_ = 188;
     double prerollSec = 0;
     {
         std::lock_guard<std::mutex> lk(ringMutex_);
@@ -171,8 +217,7 @@ bool RawRecorder::start(const RecordOptions& opts, const std::string& autoBase, 
             prerollSec = steadyNow() - ring_.front().t;
             for (auto& c : ring_) {
                 c.sealed = true;
-                queue_.push_back(c.data); // shared with the writer: feed() starts a new chunk
-                queueBytes_ += c.data->size();
+                queue_.push_back(QItem{c.data, true}); // shared with the writer: feed() starts a new chunk
             }
         }
         startTime_ = steadyNow();
@@ -190,7 +235,8 @@ bool RawRecorder::start(const RecordOptions& opts, const std::string& autoBase, 
 
 void RawRecorder::writeSplit(const uint8_t* p, size_t n) {
     uint64_t limit = UINT64_MAX;
-    if (opts_.splitBytes) limit = std::max<uint64_t>(188, opts_.splitBytes / 188 * 188);
+    const uint64_t stride = (uint64_t)stride_.load();
+    if (opts_.splitBytes) limit = std::max<uint64_t>(stride, opts_.splitBytes / stride * stride); // split on packet boundaries
     while (n > 0) {
         if (fileBytes_ >= limit) {
             const std::string prev = status().currentFile;
@@ -222,6 +268,7 @@ void RawRecorder::writeAligned(const uint8_t* p, size_t n) {
         for (size_t i = 0; i + 2 * stride < sz && i < stride; ++i) {
             if (alignBuf_[i] == 0x47 && alignBuf_[i + stride] == 0x47 && alignBuf_[i + 2 * stride] == 0x47) {
                 aligned_ = true;
+                stride_ = (int)stride;
                 writeSplit(alignBuf_.data() + i, sz - i);
                 alignBuf_.clear();
                 return;
@@ -247,9 +294,10 @@ void RawRecorder::writerLoop() {
             }
             qCv_.wait(lk, [&] { return stopReq_ || !queue_.empty(); });
             if (queue_.empty() && stopReq_) break;
-            buf = std::move(queue_.front());
+            QItem it = std::move(queue_.front());
             queue_.pop_front();
-            queueBytes_ -= buf->size();
+            if (!it.preroll) liveQueueBytes_ -= it.data->size();
+            buf = std::move(it.data);
         }
         writeAligned(buf->data(), buf->size());
     }
@@ -289,6 +337,8 @@ void RawRecorder::stop() {
 RecordingStatus RawRecorder::status() const {
     std::lock_guard<std::mutex> lk(statusMutex_);
     RecordingStatus s = status_;
+    s.droppedBytes = droppedBytes_.load();
+    s.droppedPackets = s.droppedBytes / (uint64_t)stride_.load();
     if (s.active) s.seconds = steadyNow() - startTime_;
     return s;
 }
@@ -336,11 +386,17 @@ bool RemuxRecorder::start(const RecordOptions& opts, const std::string& autoBase
     }
     part_ = opts.splitBytes ? 1 : 0;
     closedBytes_ = 0;
+    partsOpened_ = 0;
+    waitKey_ = false;
+    droppedPkts_ = 0;
+    droppedBytes_ = 0;
+    lastDropWarn_ = 0;
     startTime_ = steadyNow();
     writer_ = std::thread([this] { writerLoop(); });
     {
         std::lock_guard<std::mutex> pk(pushMutex_);
         started_ = false;
+        armTime_ = steadyNow();
         map_.clear();
         active_ = true;
     }
@@ -348,8 +404,17 @@ bool RemuxRecorder::start(const RecordOptions& opts, const std::string& autoBase
     return true;
 }
 
+void RemuxRecorder::restartAtNextKeyframe() {
+    std::lock_guard<std::mutex> pk(pushMutex_);
+    if (!active_.load() || !started_) return;
+    started_ = false;
+    armTime_ = steadyNow();
+}
+
 void RemuxRecorder::push(AVFormatContext* fmt, const AVPacket* pkt) {
     if (!active_.load() || !fmt || !pkt) return;
+    bool warn = false;
+    {
     std::lock_guard<std::mutex> pk(pushMutex_);
     if (!active_.load()) return;
     if (!started_) {
@@ -362,7 +427,8 @@ void RemuxRecorder::push(AVFormatContext* fmt, const AVPacket* pkt) {
                 break;
             }
         }
-        if (videoIn_ >= 0 && (pkt->stream_index != videoIn_ || !(pkt->flags & AV_PKT_FLAG_KEY))) return;
+        const bool armTimeout = steadyNow() - armTime_ > 5.0; // keyframe never came: start anyway
+        if (videoIn_ >= 0 && !armTimeout && (pkt->stream_index != videoIn_ || !(pkt->flags & AV_PKT_FLAG_KEY))) return;
         Item init;
         map_.assign(fmt->nb_streams, -1);
         for (unsigned i = 0; i < fmt->nb_streams; ++i) {
@@ -390,14 +456,35 @@ void RemuxRecorder::push(AVFormatContext* fmt, const AVPacket* pkt) {
     }
     if (pkt->stream_index < 0 || pkt->stream_index >= (int)map_.size() || map_[pkt->stream_index] < 0) return;
     std::lock_guard<std::mutex> qk(qMutex_);
-    if (queueBytes_ + pkt->size > 128u * 1024 * 1024) return; // disk stall: drop
-    Item it;
-    it.pkt = av_packet_clone(pkt);
-    if (!it.pkt) return;
-    it.pkt->stream_index = map_[pkt->stream_index];
-    queueBytes_ += pkt->size;
-    queue_.push_back(std::move(it));
-    qCv_.notify_one();
+    if (queueBytes_ + pkt->size > 128u * 1024 * 1024) { // disk stall: drop whole packets, report
+        ++droppedPkts_;
+        droppedBytes_ += (uint64_t)pkt->size;
+        const double now = steadyNow();
+        if (now - lastDropWarn_ > 5.0) lastDropWarn_ = now, warn = true;
+    } else {
+        Item it;
+        it.pkt = av_packet_clone(pkt);
+        if (!it.pkt) return;
+        it.pkt->stream_index = map_[pkt->stream_index];
+        queueBytes_ += pkt->size;
+        queue_.push_back(std::move(it));
+        qCv_.notify_one();
+    }
+    }
+    if (warn)
+        emit("recorder backlog full - dropping packets (disk too slow)",
+             {{"dropped_packets", droppedPkts_.load()}, {"dropped_bytes", droppedBytes_.load()}}, EventType::Warning);
+}
+
+bool RemuxRecorder::restartPart(const std::string& why) {
+    const std::string prev = status().currentFile;
+    closeOutput();
+    part_ = part_ > 0 ? part_ + 1 : 1;
+    std::string err;
+    const bool ok = openOutput(&err);
+    if (ok) emit("recording: " + why + " - continuing in " + status().currentFile, {{"action", "split"}, {"file", status().currentFile}, {"previous", prev}, {"reason", why}});
+    else emit("recording failed after " + why + ": " + err, {{"error", err}}, EventType::Error);
+    return ok;
 }
 
 static bool tsCompatible(const AVOutputFormat* ts, AVCodecID id) {
@@ -447,6 +534,7 @@ bool RemuxRecorder::openOutput(std::string* error) {
         out_ = nullptr;
         return false;
     }
+    ++partsOpened_;
     std::lock_guard<std::mutex> lk(statusMutex_);
     status_.currentFile = path;
     status_.fileCount++;
@@ -475,13 +563,19 @@ void RemuxRecorder::writerLoop() {
             if (it.pkt) queueBytes_ -= it.pkt->size;
         }
         if (!it.init.empty()) {
+            const std::string prev = status().currentFile;
             closeOutput();
             for (auto& s : streams_) avcodec_parameters_free(&s.par);
             streams_ = std::move(it.init);
             startUs_ = it.startUs;
+            waitKey_ = false;
+            lastDts_.assign(streams_.size(), AV_NOPTS_VALUE);
+            if (partsOpened_ > 0) part_ = part_ > 0 ? part_ + 1 : 1; // stream change: never overwrite a part
             std::string err;
             if (!openOutput(&err)) emit("recording failed: " + err, {{"error", err}}, EventType::Error);
-            else emit("recording started: " + status().currentFile, {{"action", "start"}, {"file", status().currentFile}, {"raw", false}});
+            else if (partsOpened_ == 1) emit("recording started: " + status().currentFile, {{"action", "start"}, {"file", status().currentFile}, {"raw", false}});
+            else emit("recording: stream layout changed - continuing in " + status().currentFile,
+                      {{"action", "split"}, {"file", status().currentFile}, {"previous", prev}, {"reason", "stream change"}});
             continue;
         }
         if (!it.pkt) continue;
@@ -495,6 +589,22 @@ void RemuxRecorder::writerLoop() {
             continue;
         }
         const bool isVideoKey = streams_[oi].par->codec_type == AVMEDIA_TYPE_VIDEO && (it.pkt->flags & AV_PKT_FLAG_KEY);
+        bool hasVideo = false;
+        for (auto& s : streams_) hasVideo |= s.par->codec_type == AVMEDIA_TYPE_VIDEO;
+        if (waitKey_) { // resume after a discontinuity at a keyframe, rebased to it
+            if (hasVideo && !isVideoKey) {
+                av_packet_free(&it.pkt);
+                continue;
+            }
+            const int64_t t0 = it.pkt->dts != AV_NOPTS_VALUE ? it.pkt->dts : it.pkt->pts;
+            if (t0 != AV_NOPTS_VALUE) startUs_ = av_rescale_q(t0, streams_[oi].tb, AV_TIME_BASE_Q);
+            lastDts_.assign(streams_.size(), AV_NOPTS_VALUE);
+            waitKey_ = false;
+            if (!restartPart("timestamp discontinuity")) {
+                av_packet_free(&it.pkt);
+                continue;
+            }
+        }
         if (opts_.splitBytes && out_->pb && (uint64_t)avio_tell(out_->pb) >= opts_.splitBytes && isVideoKey) {
             const std::string prev = status().currentFile;
             closeOutput();
@@ -513,12 +623,29 @@ void RemuxRecorder::writerLoop() {
         if (it.pkt->pts != AV_NOPTS_VALUE) it.pkt->pts -= off;
         if (it.pkt->dts != AV_NOPTS_VALUE) it.pkt->dts -= off;
         it.pkt->pos = -1;
+        const int64_t dts = it.pkt->dts;
+        const bool regress = dts != AV_NOPTS_VALUE && lastDts_[oi] != AV_NOPTS_VALUE && dts <= lastDts_[oi];
+        const bool farJump = dts != AV_NOPTS_VALUE && lastDts_[oi] != AV_NOPTS_VALUE &&
+                             av_rescale_q(dts - lastDts_[oi], os->time_base, AV_TIME_BASE_Q) > 60LL * AV_TIME_BASE;
+        if (regress || farJump || (dts != AV_NOPTS_VALUE && dts < 0 && lastDts_[oi] != AV_NOPTS_VALUE)) {
+            // HLS discontinuity / timestamp wrap / source restart: the muxer would reject every packet
+            // from here on, so start a new part at the next keyframe instead
+            waitKey_ = true;
+            av_packet_free(&it.pkt);
+            continue;
+        }
         if ((it.pkt->dts != AV_NOPTS_VALUE && it.pkt->dts < 0) || (it.pkt->pts != AV_NOPTS_VALUE && it.pkt->pts < 0)) {
             av_packet_free(&it.pkt);
             continue;
         }
-        av_interleaved_write_frame(out_, it.pkt); // takes ownership of the reference
+        if (dts != AV_NOPTS_VALUE) lastDts_[oi] = dts;
+        const int wr = av_interleaved_write_frame(out_, it.pkt); // takes ownership of the reference
         av_packet_free(&it.pkt);
+        if (wr < 0) {
+            emit("recording write error: " + avErr(wr), {{"error", avErr(wr)}}, EventType::Warning);
+            waitKey_ = true;
+            continue;
+        }
         std::lock_guard<std::mutex> lk(statusMutex_);
         status_.bytesWritten = closedBytes_ + (uint64_t)std::max<int64_t>(0, avio_tell(out_->pb));
     }
@@ -569,6 +696,8 @@ void RemuxRecorder::stop() {
 RecordingStatus RemuxRecorder::status() const {
     std::lock_guard<std::mutex> lk(statusMutex_);
     RecordingStatus s = status_;
+    s.droppedBytes = droppedBytes_.load();
+    s.droppedPackets = droppedPkts_.load();
     if (s.active) s.seconds = steadyNow() - startTime_;
     return s;
 }

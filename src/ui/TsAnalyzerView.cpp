@@ -104,7 +104,7 @@ void fillTree(QTreeWidgetItem* parent, const QString& key, const nlohmann::json&
         if (j.is_string()) v = QString::fromStdString(j.get<std::string>());
         else if (j.is_boolean()) v = j.get<bool>() ? "true" : "false";
         else if (j.is_null()) v = "null";
-        else v = QString::fromStdString(j.dump());
+        else v = QString::fromStdString(j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
         it->setText(1, v);
         it->setForeground(1, j.is_string() ? panel::cGreen() : j.is_boolean() ? panel::cPurple() : panel::cCyan());
     }
@@ -348,7 +348,7 @@ TsAnalyzerView::TsAnalyzerView(QWidget* parent) : QWidget(parent), d(std::make_u
         auto* it = d->scteList->currentItem();
         if (!it) return;
         auto j = nlohmann::json::parse(it->data(0, Qt::UserRole).toString().toStdString(), nullptr, false);
-        if (!j.is_discarded()) QApplication::clipboard()->setText(QString::fromStdString(j.dump(2)));
+        if (!j.is_discarded()) QApplication::clipboard()->setText(QString::fromStdString(j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)));
     });
     clear();
 }
@@ -434,7 +434,7 @@ void TsAnalyzerView::addEvent(const lp::AnalysisEvent& e) {
     it->setText(4, panel::fmtDur(info.dur));
     if (info.dir == panel::ScteInfo::Out) it->setForeground(3, panel::cCoral());
     else if (info.dir == panel::ScteInfo::In) it->setForeground(3, panel::cGreen());
-    it->setData(0, Qt::UserRole, e.data.is_null() ? QString() : QString::fromStdString(e.data.dump()));
+    it->setData(0, Qt::UserRole, e.data.is_null() ? QString() : QString::fromStdString(e.data.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)));
     it->setToolTip(0, QString::fromStdString(e.title));
     // keep a copy of the title for the detail header (stored in col 1 tooltip too)
     it->setText(1, info.command);

@@ -4,10 +4,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <thread>
 #include "../analysis/Scte35.h"
 #include "Ancillary.h"
+#include "Deinterlacer.h"
 #include "FFUtil.h"
 #include "HwAccel.h"
 #include "MediaInfoBuilder.h"
@@ -178,6 +180,8 @@ struct Player::Impl {
     double audioWrittenPts = NAN;   // pts of the end of the last sample written to the device
     double audioWriteTime = 0;
     std::atomic<bool> audioOutputOk{false};
+    std::atomic<int> deintMode{-1};
+    double lastAudioRetry = 0;  // audio thread
     std::atomic<double> lastPresentedPts{NAN};
     // after a seek: audio is dropped until the first video frame so both restart together
     std::atomic<bool> audioAlign{false};
@@ -193,6 +197,24 @@ struct Player::Impl {
         ts.setEventCallback([this](const AnalysisEvent& ev) {
             if (ev.type == EventType::StreamChange) infoDirty = true;
             AnalysisEvent e = ev;
+            if (e.type == EventType::Scte35) {
+                // Repeated cues (encoders retransmit the same section several times) are reported
+                // once per 30 s; the count rides on the next distinct cue.
+                const std::string key = e.data.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + e.title;
+                const double now = steadyNow();
+                auto it = scteSeen.find(key);
+                if (it != scteSeen.end() && now - it->second < 30.0) {
+                    ++scteSuppressed;
+                    return;
+                }
+                scteSeen[key] = now;
+                if (scteSeen.size() > 512)
+                    for (auto i = scteSeen.begin(); i != scteSeen.end();) i = now - i->second > 30.0 ? scteSeen.erase(i) : std::next(i);
+                if (scteSuppressed && e.data.is_object()) e.data["suppressed_repeats"] = scteSuppressed;
+                scteSuppressed = 0;
+                // The section carries raw 33-bit PTS; put it on the (unwrapped) player timeline.
+                e.pts = unwrapNear(e.pts, lastDemuxPts.load());
+            }
             if (e.wallclock == 0) e.wallclock = wallclock();
             if (listener) listener->onEvent(e);
         });
@@ -203,6 +225,17 @@ struct Player::Impl {
     }
 
     double wallclock() const { return openTime > 0 ? steadyNow() - openTime : 0; }
+
+    std::map<std::string, double> scteSeen; // input thread
+    uint64_t scteSuppressed = 0;
+    std::atomic<double> lastDemuxPts{NAN};
+    double lastCatchup = 0;                 // presenter thread
+    // Nearest value to ref of raw + k * 2^33/90 kHz (MPEG-TS PTS wrap).
+    static double unwrapNear(double raw, double ref) {
+        if (std::isnan(raw) || std::isnan(ref)) return raw;
+        constexpr double W = 8589934592.0 / 90000.0;
+        return raw + std::round((ref - raw) / W) * W;
+    }
 
     void emitEvent(AnalysisEvent ev) {
         if (ev.wallclock == 0) ev.wallclock = wallclock();
@@ -296,6 +329,13 @@ struct Player::Impl {
                 const int64_t skip = d->teePos - pos;
                 d->tee(buf + skip, (size_t)(n - skip));
                 d->teePos = pos + n;
+            } else if (pos > d->teePos && !d->opening.load() && d->teePos != INT64_MAX) {
+                // the demuxer skipped ahead on its own: resync the tee here and report the hole
+                const int64_t gap = pos - d->teePos;
+                d->tee(buf, (size_t)n);
+                d->teePos = pos + n;
+                d->emitSimple(EventType::Warning, "TS analysis gap: demuxer skipped " + std::to_string(gap) + " bytes", NAN,
+                              {{"gap_bytes", gap}, {"offset", pos}});
             } else {
                 d->noteBytes(0);
             }
@@ -338,7 +378,7 @@ struct Player::Impl {
             }
             int r = avio_open2(&proto, src.avioUrl.c_str(), AVIO_FLAG_READ, &icb, &protoOpts.d);
             if (r < 0) {
-                err = "cannot open " + src.url + ": " + openErrText(r);
+                err = "cannot open " + redactUrl(src.url) + ": " + openErrText(r);
                 return false;
             }
             protoSeekable = !src.live && (proto->seekable & AVIO_SEEKABLE_NORMAL);
@@ -373,18 +413,18 @@ struct Player::Impl {
 
         int r = avformat_open_input(&fmt, teeMode ? nullptr : src.avioUrl.c_str(), ifmt, &demuxOpts.d);
         if (r < 0) {
-            err = "cannot open " + src.url + ": " + openErrText(r);
+            err = "cannot open " + redactUrl(src.url) + ": " + openErrText(r);
             fmt = nullptr; // freed by avformat_open_input
             return false;
         }
         r = avformat_find_stream_info(fmt, nullptr);
         if (r < 0) {
-            err = "cannot read stream info from " + src.url + ": " + openErrText(r);
+            err = "cannot read stream info from " + redactUrl(src.url) + ": " + openErrText(r);
             return false;
         }
         if (fmt->nb_streams == 0) {
             // some FFmpeg versions return success with no streams when the interrupt fired
-            err = "no streams found in " + src.url + (abortReq || steadyNow() > openDeadline ? ": " + openErrText(0) : std::string());
+            err = "no streams found in " + redactUrl(src.url) + (abortReq || steadyNow() > openDeadline ? ": " + openErrText(0) : std::string());
             return false;
         }
         const bool isLive = src.live || (!src.isFile && fmt->duration == AV_NOPTS_VALUE);
@@ -403,7 +443,7 @@ struct Player::Impl {
     }
 
     void refreshInfo(bool notify, bool changed) {
-        MediaInfo mi = buildMediaInfo(fmt, src.url, live.load());
+        MediaInfo mi = buildMediaInfo(fmt, redactUrl(src.url), live.load());
         {
             std::lock_guard<std::mutex> lk(infoMutex);
             // keep values discovered while decoding
@@ -413,7 +453,10 @@ struct Player::Impl {
             info = mi;
             signature = streamSignature(fmt);
         }
-        if (changed) emitSimple(EventType::StreamChange, "stream parameters changed", NAN, {{"streams", (int)fmt->nb_streams}});
+        if (changed) {
+            emitSimple(EventType::StreamChange, "stream parameters changed", NAN, {{"streams", (int)fmt->nb_streams}});
+            remux.restartAtNextKeyframe(); // new/changed streams go into a new remux part
+        }
         if (notify && listener) listener->onInfo(mi);
     }
 
@@ -710,6 +753,8 @@ struct Player::Impl {
         ps.wallclock = wallclock();
         ps.size = pkt->size;
         ps.keyframe = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        if (!std::isnan(ps.pts)) lastDemuxPts = ps.pts;
+        else if (!std::isnan(ps.dts)) lastDemuxPts = ps.dts;
         if (listener) listener->onPacket(ps);
 
         if (remux.active()) remux.push(fmt, pkt);
@@ -731,7 +776,7 @@ struct Player::Impl {
                 waitKey = false;
             }
             if (isLive && (videoQ.durationSec() > kLiveHardCapSec || videoQ.bytes() > kLiveHardCapBytes)) {
-                videoQ.clear();
+                videoQ.clearPackets(); // keep pending Reconfig/Flush so codec switches still apply
                 waitKey = true;
                 waitKeySince = steadyNow();
                 std::lock_guard<std::mutex> lk(statsMutex);
@@ -781,6 +826,9 @@ struct Player::Impl {
         SwsContext* swsScope = nullptr;
         CaptionDecoder captions;
         TimecodeTracker tc;
+        Deinterlacer deint;
+        std::deque<std::shared_ptr<VideoFrame>> pendingDeint; // waiting for their deinterlaced picture
+        bool deintFailed = false;
         std::optional<HdrMetadata> lastHdr;
         bool hdrSeen = false;
         int lastAfd = -1;
@@ -860,6 +908,7 @@ struct Player::Impl {
                 openVideoDecoder(vd, true);
                 configureTimecode(vd);
                 vd.captions.reset();
+                resetDeinterlacer(vd);
                 it.release();
                 continue;
             }
@@ -868,6 +917,7 @@ struct Player::Impl {
                 if (vd.ctx) avcodec_flush_buffers(vd.ctx);
                 vd.captions.reset();
                 vd.tc.reset();
+                resetDeinterlacer(vd);
                 frameQ.clear();
                 it.release();
                 continue;
@@ -901,21 +951,19 @@ struct Player::Impl {
                 }
                 vd.consecutiveErrors = 0;
                 vd.framesOut++;
-                auto vf = processVideoFrame(vd, frame);
+                std::vector<std::shared_ptr<VideoFrame>> ready;
+                processVideoFrame(vd, frame, ready);
                 av_frame_unref(frame);
-                if (!vf) continue;
                 {
                     std::lock_guard<std::mutex> lk(statsMutex);
                     st.videoFramesDecoded++;
                 }
-                if (std::isnan(videoStartPts.load()) && serial.load() == mySerial) videoStartPts = vf->pts;
-                FrameItem fi;
-                fi.frame = std::move(vf);
-                fi.serial = mySerial;
-                fi.duration = frameDuration(vd);
-                frameQ.push(std::move(fi), [&] { return abortReq.load() || serial.load() != mySerial; });
+                deliverFrames(vd, ready, mySerial);
             }
             if (it.kind == PktItem::Eof) {
+                std::vector<std::shared_ptr<VideoFrame>> ready;
+                finishDeinterlacer(vd, ready);
+                deliverFrames(vd, ready, mySerial);
                 audioAlign = false;
                 FrameItem fi;
                 fi.eof = true;
@@ -926,6 +974,18 @@ struct Player::Impl {
             it.release();
         }
         av_frame_free(&frame);
+    }
+
+    void deliverFrames(VideoDecoder& vd, std::vector<std::shared_ptr<VideoFrame>>& ready, int mySerial) {
+        for (auto& vf : ready) {
+            if (std::isnan(videoStartPts.load()) && serial.load() == mySerial) videoStartPts = vf->pts;
+            FrameItem fi;
+            fi.frame = std::move(vf);
+            fi.serial = mySerial;
+            fi.duration = frameDuration(vd);
+            frameQ.push(std::move(fi), [&] { return abortReq.load() || serial.load() != mySerial; });
+        }
+        ready.clear();
     }
 
     double frameDuration(const VideoDecoder& vd) const {
@@ -946,7 +1006,57 @@ struct Player::Impl {
         }
     }
 
-    std::shared_ptr<VideoFrame> processVideoFrame(VideoDecoder& vd, AVFrame* frame) {
+    void convertToRgba(VideoDecoder& vd, const AVFrame* src, VideoFrame& vf) {
+        const int w = src->width, h = src->height;
+        if (w <= 0 || h <= 0) return;
+        vd.swsRgba = sws_getCachedContext(vd.swsRgba, w, h, (AVPixelFormat)src->format, w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!vd.swsRgba) return;
+        sws_setColorspaceDetails(vd.swsRgba, sws_getCoefficients(swsColorspace(src)), isFullRange(src) ? 1 : 0, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0,
+                                 1 << 16, 1 << 16);
+        vf.rgba.resize((size_t)w * h * 4);
+        uint8_t* dst[4] = {vf.rgba.data(), nullptr, nullptr, nullptr};
+        int dstStride[4] = {w * 4, 0, 0, 0};
+        sws_scale(vd.swsRgba, src->data, src->linesize, 0, h, dst, dstStride);
+        vf.width = w;
+        vf.height = h;
+    }
+
+    // Moves deinterlaced pictures out of the filter onto their (FIFO-matched) pending frames.
+    void drainDeinterlacer(VideoDecoder& vd, std::vector<std::shared_ptr<VideoFrame>>& out) {
+        AVFrame* f = av_frame_alloc();
+        while (vd.deint.pull(f)) {
+            if (!vd.pendingDeint.empty()) {
+                auto vf = std::move(vd.pendingDeint.front());
+                vd.pendingDeint.pop_front();
+                convertToRgba(vd, f, *vf);
+                vf->deinterlaced = true;
+                out.push_back(std::move(vf));
+            }
+            av_frame_unref(f);
+        }
+        av_frame_free(&f);
+        while (vd.pendingDeint.size() > 8) { // filter fell behind / lost frames: don't stall the pipeline
+            out.push_back(std::move(vd.pendingDeint.front()));
+            vd.pendingDeint.pop_front();
+        }
+    }
+
+    void finishDeinterlacer(VideoDecoder& vd, std::vector<std::shared_ptr<VideoFrame>>& out) {
+        if (!vd.deint.active()) return;
+        vd.deint.flush();
+        drainDeinterlacer(vd, out);
+        for (auto& vf : vd.pendingDeint) out.push_back(std::move(vf));
+        vd.pendingDeint.clear();
+        vd.deint.reset();
+    }
+
+    void resetDeinterlacer(VideoDecoder& vd) {
+        vd.deint.reset();
+        vd.pendingDeint.clear();
+        vd.deintFailed = false;
+    }
+
+    void processVideoFrame(VideoDecoder& vd, AVFrame* frame, std::vector<std::shared_ptr<VideoFrame>>& out) {
         AVFrame* srcFrame = frame;
         AVFrame* swFrame = nullptr;
         const bool hwFrame = frame->hw_frames_ctx != nullptr;
@@ -956,7 +1066,7 @@ struct Player::Impl {
                 av_frame_free(&swFrame);
                 std::lock_guard<std::mutex> lk(statsMutex);
                 st.decodeErrors++;
-                return nullptr;
+                return;
             }
             av_frame_copy_props(swFrame, frame);
             srcFrame = swFrame;
@@ -1033,16 +1143,6 @@ struct Player::Impl {
         if (w > 0 && h > 0) {
             const int* srcCoef = sws_getCoefficients(swsColorspace(srcFrame));
             const int srcRange = isFullRange(srcFrame) ? 1 : 0;
-            if (opts.convertRgba) {
-                vd.swsRgba = sws_getCachedContext(vd.swsRgba, w, h, sfmt, w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
-                if (vd.swsRgba) {
-                    sws_setColorspaceDetails(vd.swsRgba, srcCoef, srcRange, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
-                    vf->rgba.resize((size_t)w * h * 4);
-                    uint8_t* dst[4] = {vf->rgba.data(), nullptr, nullptr, nullptr};
-                    int dstStride[4] = {w * 4, 0, 0, 0};
-                    sws_scale(vd.swsRgba, srcFrame->data, srcFrame->linesize, 0, h, dst, dstStride);
-                }
-            }
             int sw = std::min(640, w);
             int sh = std::max(2, (int)std::lround((double)h * sw / w));
             sw &= ~1;
@@ -1064,8 +1164,27 @@ struct Player::Impl {
                 vf->scope = std::move(img);
             }
         }
+        // --- RGBA (optionally deinterlaced; the scope image above stays on the original frame)
+        const int dmode = deintMode.load();
+        if (dmode == 0 && vd.deint.active()) finishDeinterlacer(vd, out); // switched off: release held frames
+        const bool wantDeint = opts.convertRgba && dmode != 0 && !vd.deintFailed && (dmode == 1 || vf->interlaced || vd.deint.active());
+        if (wantDeint) {
+            if (vd.deint.push(srcFrame, vd.tb, dmode != 1)) {
+                vd.pendingDeint.push_back(std::move(vf));
+                drainDeinterlacer(vd, out);
+            } else {
+                vd.deintFailed = true;
+                emitSimple(EventType::Warning, vd.deint.error().empty() ? std::string("deinterlacer failed") : vd.deint.error());
+                for (auto& p : vd.pendingDeint) out.push_back(std::move(p));
+                vd.pendingDeint.clear();
+                convertToRgba(vd, srcFrame, *vf);
+                out.push_back(std::move(vf));
+            }
+        } else {
+            if (opts.convertRgba) convertToRgba(vd, srcFrame, *vf);
+            out.push_back(std::move(vf));
+        }
         if (swFrame) av_frame_free(&swFrame);
-        return vf;
     }
 
     // ------------------------------------------------------------ presenter thread
@@ -1171,7 +1290,9 @@ struct Player::Impl {
             // live latency control (system clock master; the audio thread handles audio master)
             if (live.load() && !audioMaster) {
                 const double backlog = videoQ.durationSec() + frameQ.spanSec();
-                if (backlog > kLiveMaxLatency) {
+                // shift once, then let the late frames drain before judging the backlog again
+                if (backlog > kLiveMaxLatency && steadyNow() - lastCatchup > 1.0) {
+                    lastCatchup = steadyNow();
                     std::lock_guard<std::mutex> lk(clockMutex);
                     sys.set(sys.get() + (backlog - kLiveTargetLatency));
                     continue;
@@ -1251,7 +1372,7 @@ struct Player::Impl {
         audioOut->close();
         const bool ok = opts.realtime && audioOut->open(ad.inRate, ad.outChannels);
         if (opts.realtime && !ok) emitSimple(EventType::Warning, "audio output unavailable - playing video only on system clock");
-        if (!ok) audioClockReady = true;
+        if (!ok) audioClockReady = true, lastAudioRetry = steadyNow();
         if (ok) audioOut->setPaused(paused.load());
         audioOutputOk = ok;
         return true;
@@ -1367,13 +1488,26 @@ struct Player::Impl {
         if (audioOutputOk.load()) {
             size_t off = 0;
             const size_t frames = (size_t)got;
+            double stalledSince = 0;
             while (off < frames && !abortReq && serial.load() == mySerial) {
                 if (paused.load()) {
+                    stalledSince = 0;
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     continue;
                 }
                 const size_t n = audioOut->write(block->samples.data() + off * ch, frames - off);
                 off += n;
+                if (n == 0) {
+                    if (stalledSince == 0) stalledSince = steadyNow();
+                    else if (steadyNow() - stalledSince > 1.5) { // device gone / not consuming
+                        audioOutputOk = false;
+                        lastAudioRetry = steadyNow();
+                        emitSimple(EventType::Warning, "audio output lost - playing video only on system clock");
+                        break;
+                    }
+                } else {
+                    stalledSince = 0;
+                }
                 if (n > 0 && !std::isnan(block->pts)) {
                     std::lock_guard<std::mutex> lk(clockMutex);
                     audioWrittenPts = block->pts + (double)off / ad.inRate;
@@ -1383,7 +1517,16 @@ struct Player::Impl {
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
             }
-        } else if (!std::isnan(block->pts)) {
+        } else if (!abortReq && steadyNow() - lastAudioRetry > 5.0) {
+            // retry the device every 5 s (USB headset re-plugged, default device switched back...)
+            lastAudioRetry = steadyNow();
+            if (audioOut->open(ad.inRate, ad.outChannels)) {
+                audioOut->setPaused(paused.load());
+                audioOutputOk = true;
+                emitSimple(EventType::Info, "audio output restored");
+            }
+        }
+        if (!audioOutputOk.load() && !std::isnan(block->pts)) {
             // no device: pace roughly against the system clock so onAudio stays near real time
             for (;;) {
                 if (abortReq || serial.load() != mySerial) break;
@@ -1450,6 +1593,8 @@ struct Player::Impl {
         videoQ.setAbort(true);
         audioQ.setAbort(true);
         frameQ.setAbort(true);
+        // release an audio thread blocked in the device (write/open waiting on the GUI thread)
+        if (audioOut) audioOut->close();
         if (inputThread.joinable()) inputThread.join();
         if (presentThread.joinable()) presentThread.join();
         if (videoThread.joinable()) videoThread.join();
@@ -1487,6 +1632,7 @@ bool Player::open(const OpenOptions& opts) {
         d->setState(PlayerState::Error, m);
         return false;
     }
+    d->deintMode = opts.deinterlace;
     d->teeMode = d->src.mode == InputMode::TeeTs || d->src.mode == InputMode::RtpTs;
     d->rtpMode = d->src.mode == InputMode::RtpTs;
     // pre-roll only makes sense for sources read at (roughly) real-time rate
@@ -1518,6 +1664,8 @@ bool Player::seek(double seconds) {
     d->seekReq = true;
     return true;
 }
+
+void Player::setDeinterlace(int mode) { d->deintMode = std::clamp(mode, -1, 1); }
 
 void Player::setVolume(float v) {
     if (d->audioOut) d->audioOut->setVolume(std::clamp(v, 0.0f, 1.0f));

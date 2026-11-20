@@ -257,7 +257,7 @@ void EventLogView::addEvent(const lp::AnalysisEvent& e) {
     r.typeName = lp::toString(e.type);
     r.title = QString::fromStdString(e.title);
     r.detail = QString::fromStdString(e.detail);
-    if (!e.data.is_null()) r.json = QString::fromStdString(e.data.dump(2));
+    if (!e.data.is_null()) r.json = QString::fromStdString(e.data.dump(2, ' ', false, nlohmann::json::error_handler_t::replace));
     d->model->append(std::move(r));
     d->scrollPending = true;
 }

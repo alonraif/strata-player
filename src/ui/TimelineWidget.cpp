@@ -442,8 +442,19 @@ void TimelineWidget::addPacket(const lp::PacketStat& p) {
     if (std::isnan(t)) return;
     d->noteTime(t);
     if (p.mediaType == 'v' || p.mediaType == 'a') {
-        d->bins[(long long)std::floor(t)] += p.size;
-        if (d->bins.size() > kMaxBins) d->bins.erase(d->bins.begin());
+        const long long key = (long long)std::floor(t);
+        // live timestamp discontinuity (source restart / wrap): start the graph over instead of
+        // mixing two timelines (and evicting the newest bins)
+        if (!d->bins.empty() && d->isLive() && (key < d->bins.begin()->first - 10 || key > d->bins.rbegin()->first + 600)) {
+            d->bins.clear();
+            d->keys.clear();
+        }
+        d->bins[key] += p.size;
+        if (d->bins.size() > kMaxBins) {
+            // evict the end farthest from the newest sample
+            if (key - d->bins.begin()->first >= d->bins.rbegin()->first - key) d->bins.erase(d->bins.begin());
+            else d->bins.erase(std::prev(d->bins.end()));
+        }
     }
     if (p.mediaType == 'v' && p.keyframe) {
         if (d->keys.empty() || t >= d->keys.back()) d->keys.push_back(t);

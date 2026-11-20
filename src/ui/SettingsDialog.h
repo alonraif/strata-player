@@ -13,6 +13,8 @@ public:
     static double prerollSeconds();
     static double openTimeout();
     static bool smoothScaling();
+    static int deinterlace();            // -1 auto, 0 off, 1 always
+    static void setDeinterlace(int mode);
 signals:
     void changed();
 private:

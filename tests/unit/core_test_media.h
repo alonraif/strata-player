@@ -26,6 +26,7 @@ struct MediaSpec {
     std::string audioCodec = "mp2";
     std::string timecode;                   // e.g. "10:00:00:00"
     int gop = 12;
+    bool interlaced = false;                // TFF interlaced coding + frame flags
 };
 
 // Unique per process: ctest -j runs every test case in its own process, concurrently.
@@ -61,6 +62,10 @@ inline std::string makeMedia(const MediaSpec& s) {
     vc->colorspace = AVCOL_SPC_BT709;
     vc->color_range = AVCOL_RANGE_MPEG;
     if (oc->oformat->flags & AVFMT_GLOBALHEADER) vc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    if (s.interlaced) {
+        vc->flags |= AV_CODEC_FLAG_INTERLACED_DCT | AV_CODEC_FLAG_INTERLACED_ME;
+        vc->field_order = AV_FIELD_TT;
+    }
     if (!s.timecode.empty() && venc->id == AV_CODEC_ID_MPEG2VIDEO) av_opt_set(vc->priv_data, "gop_timecode", s.timecode.c_str(), 0);
     if (avcodec_open2(vc, venc, nullptr) < 0) return "open video encoder";
     AVStream* vs = avformat_new_stream(oc, nullptr);
@@ -130,6 +135,7 @@ inline std::string makeMedia(const MediaSpec& s) {
             }
         }
         vf->pts = i;
+        if (s.interlaced) vf->flags |= AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
         avcodec_send_frame(vc, vf);
         drain(vc, vs);
         if (ac) {

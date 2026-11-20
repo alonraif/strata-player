@@ -123,6 +123,14 @@ inline bool isValidUtf8(const uint8_t* p, size_t n) {
         if (i + len > n) return false;
         for (size_t k = 1; k < len; ++k)
             if ((p[i + k] & 0xC0) != 0x80) return false;
+        // reject overlongs, UTF-16 surrogates and code points above U+10FFFF (RFC 3629)
+        if (len >= 3) {
+            const uint8_t c1 = p[i + 1];
+            if (c == 0xE0 && c1 < 0xA0) return false;
+            if (c == 0xED && c1 > 0x9F) return false;
+            if (c == 0xF0 && c1 < 0x90) return false;
+            if (c == 0xF4 && c1 > 0x8F) return false;
+        }
         i += len;
     }
     return true;

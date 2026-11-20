@@ -118,7 +118,14 @@ void RecorderPanel::setStatus(const lp::RecordingStatus& s) {
     if (s.active || !s.currentFile.empty()) {
         m_lastFile = QString::fromStdString(s.currentFile);
         m_file->setText(m_lastFile);
-        m_bytes->setText(human(double(s.bytesWritten)) + (s.fileCount > 1 ? tr("  (%1 files)").arg(s.fileCount) : QString()));
+        QString b = human(double(s.bytesWritten)) + (s.fileCount > 1 ? tr("  (%1 files)").arg(s.fileCount) : QString());
+        if (s.droppedBytes > 0) {
+            b += tr("  - INCOMPLETE: %1 dropped (%2 packets, disk too slow)").arg(human(double(s.droppedBytes))).arg(s.droppedPackets);
+            m_bytes->setStyleSheet("color:#ff9800;font-weight:bold");
+        } else {
+            m_bytes->setStyleSheet({});
+        }
+        m_bytes->setText(b);
         int t = int(s.seconds);
         m_dur->setText(QString("%1:%2:%3").arg(t / 3600, 2, 10, QChar('0')).arg(t / 60 % 60, 2, 10, QChar('0')).arg(t % 60, 2, 10, QChar('0')));
         m_mode->setText(s.rawMode ? tr("Raw byte-exact dump") : tr("Remux copy (no re-encode)"));

@@ -119,6 +119,7 @@ void TimecodeTracker::configure(AVRational frameRate, const std::string& startTa
 void TimecodeTracker::reset() {
     haveAnchor_ = false;
     lastFrame_ = -1;
+    lastPts_ = NAN;
     anchorPts_ = NAN;
     emittedFirst_ = false;
     source_.clear();
@@ -184,6 +185,15 @@ TimecodeTracker::Result TimecodeTracker::update(const AVFrame* f, double pts) {
         anchorFrame_ = fn;
         anchorPts_ = pts;
     };
+    // Timestamp jump (live source restart, wrap, splice) while extrapolating: keep counting from the
+    // last frame instead of producing a timecode from the bogus pts delta.
+    if (haveAnchor_ && source_ != "S12M" && !std::isnan(pts) && !std::isnan(lastPts_) && lastFrame_ >= 0 &&
+        (pts < lastPts_ - 1.0 || pts > lastPts_ + 10.0)) {
+        anchorFrame_ = lastFrame_ + 1;
+        anchorPts_ = pts;
+        if (source_ == "tag") startTag_.clear(); // don't snap back to the container start timecode
+    }
+    if (!std::isnan(pts)) lastPts_ = pts;
     int64_t frameNum = -1;
     if (src == "S12M") {
         bool drop = false;

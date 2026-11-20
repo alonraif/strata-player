@@ -69,6 +69,9 @@ QString humanBytes(double b) {
 }
 }
 
+// Credentials (SRT passphrase, RTMP stream key, user:pass@...) never reach the screen/report.
+static QString redacted(const QString& url) { return QString::fromStdString(lp::redactUrl(url.toStdString())); }
+
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     setWindowTitle("LiveU Player");
     setAcceptDrops(true);
@@ -216,7 +219,7 @@ void MainWindow::buildToolbar() {
     m_src->lineEdit()->setPlaceholderText(tr("file path or URL (srt://, udp://, rtmp://, https://...m3u8, rtsp://, ndi://) - Enter to open"));
     m_src->lineEdit()->setClearButtonEnabled(true);
     QSettings st;
-    m_src->addItems(st.value("history").toStringList());
+    for (const auto& u : st.value("history").toStringList()) m_src->addItem(redacted(u), u);
     m_src->setCurrentIndex(-1);
     connect(m_src->lineEdit(), &QLineEdit::returnPressed, this, &MainWindow::openFromCombo);
     connect(m_src, qOverload<int>(&QComboBox::activated), this, [this](int) { openFromCombo(); });
@@ -287,6 +290,23 @@ void MainWindow::buildMenus() {
     mp->addAction(tr("Seek forward 5 s"), QKeySequence(Qt::Key_Right), this, [this] { seekRelative(5); });
     mp->addSeparator();
     mp->addAction(tr("Toggle video fullscreen"), QKeySequence(Qt::Key_F), this, &MainWindow::toggleFullscreen);
+    {
+        auto* dm = mp->addMenu(tr("Deinterlace"));
+        auto* grp = new QActionGroup(this);
+        const int cur = SettingsDialog::deinterlace();
+        const std::pair<QString, int> modes[] = {{tr("Auto (interlaced frames only)"), -1}, {tr("Off"), 0}, {tr("Always"), 1}};
+        for (const auto& [label, mode] : modes) {
+            QAction* a = dm->addAction(label);
+            a->setCheckable(true);
+            a->setChecked(mode == cur);
+            grp->addAction(a);
+            const int md = mode;
+            connect(a, &QAction::triggered, this, [this, md] {
+                SettingsDialog::setDeinterlace(md);
+                if (m_bridge->isOpen()) m_bridge->player().setDeinterlace(md); // applies live
+            });
+        }
+    }
     mp->addSeparator();
     mp->addAction(m_actSnap);
     m_actCopyFrame = mp->addAction(tr("Copy frame to clipboard"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C), this, [this] { snapshot(true); });
@@ -369,7 +389,7 @@ void MainWindow::addHistory(const QString& s) {
     st.setValue("history", h);
     m_src->blockSignals(true);
     m_src->clear();
-    m_src->addItems(h);
+    for (const auto& u : h) m_src->addItem(redacted(u), u); // shown redacted, real URL as item data
     m_src->setCurrentIndex(0);
     m_src->blockSignals(false);
     rebuildRecentMenu();
@@ -379,7 +399,7 @@ void MainWindow::rebuildRecentMenu() {
     if (!m_recentMenu) return;
     m_recentMenu->clear();
     const QStringList h = QSettings().value("history").toStringList();
-    for (const auto& s : h) m_recentMenu->addAction(s, this, [this, s] { openSource(s); });
+    for (const auto& s : h) m_recentMenu->addAction(redacted(s), this, [this, s] { openSource(s); });
     if (!h.isEmpty()) {
         m_recentMenu->addSeparator();
         m_recentMenu->addAction(tr("Clear history"), this, [this] {
@@ -400,15 +420,23 @@ void MainWindow::openFileDialog() {
     openSource(f);
 }
 
+QString MainWindow::comboUrl() const {
+    // the combo shows redacted URLs; map a displayed entry back to the real one
+    const QString s = m_src->currentText().trimmed();
+    const int i = m_src->findText(s);
+    if (i >= 0 && m_src->itemData(i).isValid()) return m_src->itemData(i).toString();
+    return s;
+}
+
 void MainWindow::openUrlDialog() {
-    OpenSourceDialog d(this, m_src->currentText());
+    OpenSourceDialog d(this, comboUrl());
     if (d.exec() != QDialog::Accepted || d.url().isEmpty()) return;
     lp::OpenOptions o = d.options();
     openSource(d.url(), &o);
 }
 
 void MainWindow::openFromCombo() {
-    QString s = m_src->currentText().trimmed();
+    const QString s = comboUrl();
     if (!s.isEmpty()) openSource(s);
 }
 
@@ -422,6 +450,7 @@ void MainWindow::openSource(const QString& urlIn, const lp::OpenOptions* optsIn)
         o.hwaccel = SettingsDialog::hwaccel();
         o.prerollSeconds = SettingsDialog::prerollSeconds();
         o.openTimeoutSec = SettingsDialog::openTimeout();
+        o.deinterlace = SettingsDialog::deinterlace();
     }
     o.url = url.toStdString();
     // Fresh session: clear every view.
@@ -442,13 +471,17 @@ void MainWindow::openSource(const QString& urlIn, const lp::OpenOptions* optsIn)
     m_currentUrl = url;
     m_openHwaccel = o.hwaccel;
     m_formatLine.clear();
-    m_video->setMessage(tr("Opening %1 ...").arg(url));
+    m_video->setMessage(tr("Opening %1 ...").arg(redacted(url)));
     m_video->setFormatText({});
     addHistory(url);
-    setWindowTitle(QString("LiveU Player - %1").arg(QFileInfo(url).fileName().isEmpty() ? url : QFileInfo(url).fileName()));
+    {
+        const QString shown = redacted(url);
+        const QString name = QFileInfo(url).exists() ? QFileInfo(url).fileName() : shown;
+        setWindowTitle(QString("LiveU Player - %1").arg(name));
+    }
     if (!m_bridge->open(o)) {
-        m_video->setMessage(tr("Failed to open %1").arg(url));
-        statusBar()->showMessage(tr("Failed to start opening %1").arg(url), 5000);
+        m_video->setMessage(tr("Failed to open %1").arg(redacted(url)));
+        statusBar()->showMessage(tr("Failed to start opening %1").arg(redacted(url)), 5000);
     }
     m_recorder->setSourceActive(true);
     updateTransportUi();
@@ -645,8 +678,18 @@ void MainWindow::onStats(const lp::PlayerStats& s) {
 void MainWindow::onRecording(const lp::RecordingStatus& r) {
     m_recorder->setStatus(r);
     if (r.active) {
-        m_recBadge->setText(QString("REC  %1  %2").arg(humanBytes(double(r.bytesWritten))).arg(fmtTime(r.seconds)));
-        m_recBadge->setStyleSheet("background:#c62828;color:white;font-weight:bold;border-radius:3px;padding:2px 6px");
+        QString t = QString("REC  %1  %2").arg(humanBytes(double(r.bytesWritten))).arg(fmtTime(r.seconds));
+        if (r.droppedBytes > 0) {
+            // disk could not keep up: the file has holes - make that impossible to miss
+            t += tr("  INCOMPLETE: %1 dropped").arg(humanBytes(double(r.droppedBytes)));
+            m_recBadge->setToolTip(tr("Recording incomplete: %1 bytes (%2 packets) dropped because the disk could not keep up")
+                                       .arg(r.droppedBytes).arg(r.droppedPackets));
+            m_recBadge->setStyleSheet("background:#ef6c00;color:white;font-weight:bold;border-radius:3px;padding:2px 6px");
+        } else {
+            m_recBadge->setToolTip({});
+            m_recBadge->setStyleSheet("background:#c62828;color:white;font-weight:bold;border-radius:3px;padding:2px 6px");
+        }
+        m_recBadge->setText(t);
     } else m_recBadge->clear(), m_recBadge->setStyleSheet({});
     if (m_actRec->isChecked() != r.active) m_actRec->setChecked(r.active);
     m_wasRecording = r.active;
@@ -656,7 +699,7 @@ void MainWindow::onRecording(const lp::RecordingStatus& r) {
 
 void MainWindow::refreshReport() {
     m_report->setContent(m_info, m_bridge->isOpen() ? m_bridge->player().tsSnapshot() : lp::TsSnapshot{},
-                         m_bridge->isOpen() && m_bridge->player().isTsSource(), m_stats, m_events->toCsv(), m_currentUrl);
+                         m_bridge->isOpen() && m_bridge->player().isTsSource(), m_stats, m_events->toCsv(), redacted(m_currentUrl));
 }
 
 void MainWindow::exportReport() {
@@ -765,7 +808,7 @@ bool MainWindow::snapshot(bool toClipboard) {
         return false;
     }
     SnapshotInfo info;
-    info.source = m_currentUrl;
+    info.source = redacted(m_currentUrl);
     info.formatLine = m_formatLine;
     info.scteState = m_video->scteStateText();
     const bool burn = m_actBurnIn->isChecked();
@@ -779,7 +822,7 @@ bool MainWindow::snapshot(bool toClipboard) {
     QSettings st;
     QString dir = st.value("snapshot/dir", SnapshotExporter::defaultDir()).toString();
     if (!QDir().mkpath(dir)) dir = SnapshotExporter::defaultDir();
-    const QString path = SnapshotExporter::uniquePath(dir, SnapshotExporter::autoFileName(*f, m_currentUrl));
+    const QString path = SnapshotExporter::uniquePath(dir, SnapshotExporter::autoFileName(*f, redacted(m_currentUrl)));
     if (!img.save(path, "PNG")) {
         statusBar()->showMessage(tr("Could not write %1").arg(QDir::toNativeSeparators(path)), 8000);
         return false;

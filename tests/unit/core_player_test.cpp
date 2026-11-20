@@ -349,6 +349,41 @@ TEST_F(CoreMedia, RemuxRecorderWritesPlayableFile) {
     EXPECT_EQ(mi.streams[0].codecName, "mpeg2video");
 }
 
+TEST_F(CoreMedia, DeinterlaceInterlacedFrames) {
+    lptest::MediaSpec spec;
+    spec.path = (dir / "interlaced.ts").string();
+    spec.interlaced = true;
+    spec.width = 720;
+    spec.height = 576;
+    spec.audioChannels = 0;
+    spec.seconds = 1.0;
+    ASSERT_EQ(lptest::makeMedia(spec), "");
+    for (int mode : {-1, 0, 1}) {
+        Collector c;
+        lp::Player p(&c, lp::makeNullAudioOutput(false));
+        lp::OpenOptions o;
+        o.url = spec.path;
+        o.realtime = false;
+        o.hwaccel = false;
+        o.deinterlace = mode;
+        ASSERT_TRUE(p.open(o));
+        ASSERT_TRUE(c.waitFor(lp::PlayerState::Ended, 20)) << c.error;
+        p.close();
+        ASSERT_EQ(c.videoFrames, 25u) << "mode " << mode; // one output per input, last one flushed at EOF
+        int deint = 0, inter = 0;
+        for (auto& f : c.frames) {
+            deint += f->deinterlaced;
+            inter += f->interlaced;
+            EXPECT_EQ(f->rgba.size(), 720u * 576u * 4u);
+            ASSERT_TRUE(f->scope);
+        }
+        EXPECT_EQ(inter, 25) << "mode " << mode;
+        EXPECT_EQ(deint, mode == 0 ? 0 : 25) << "mode " << mode;
+        // pts order preserved through the filter
+        for (size_t i = 1; i < c.frames.size(); ++i) EXPECT_GT(c.frames[i]->pts, c.frames[i - 1]->pts);
+    }
+}
+
 class CoreSeek : public CoreMedia, public ::testing::WithParamInterface<const char*> {};
 INSTANTIATE_TEST_SUITE_P(Files, CoreSeek, ::testing::Values("six.mkv", "mpeg2_tc.ts"));
 
@@ -438,4 +473,38 @@ TEST(CoreLifecycle, VersionInfo) {
     const std::string v = lp::ffmpegVersionInfo();
     EXPECT_NE(v.find("libavcodec"), std::string::npos);
     EXPECT_STREQ(lp::toString(lp::PlayerState::Playing), "playing");
+}
+
+// Pre-roll larger than the live backlog cap must not cause live data loss after the seam, and a
+// disk-stall overflow must drop whole packets only.
+#include "Recorder.h"
+TEST(CoreRecorder, PrerollSeamIsByteExact) {
+    namespace fs = std::filesystem;
+    const fs::path dir = lptest::tempDir() / "seam";
+    fs::create_directories(dir);
+    lp::detail::RawRecorder rec;
+    rec.setPreroll(3600);
+    uint64_t seq = 0;
+    std::vector<uint8_t> pkt(188 * 7);
+    auto make = [&] {
+        for (int k = 0; k < 7; ++k) {
+            uint8_t* b = pkt.data() + 188 * k;
+            b[0] = 0x47; b[1] = 0x01; b[2] = 0x00; b[3] = 0x10;
+            for (int i = 4; i + 8 <= 188; i += 8) memcpy(b + i, &seq, 8);
+            ++seq;
+        }
+    };
+    for (size_t n = 0; n < (300u << 20); n += pkt.size()) { make(); rec.feed(pkt.data(), pkt.size()); }
+    lp::RecordOptions o;
+    o.directory = dir.string();
+    o.fileName = "rec.ts";
+    std::string err;
+    ASSERT_TRUE(rec.start(o, "x", &err)) << err;
+    for (size_t n = 0; n < (20u << 20); n += pkt.size()) { make(); rec.feed(pkt.data(), pkt.size()); }
+    rec.stop();
+    const auto st = rec.status();
+    EXPECT_EQ(st.droppedBytes, 0u);
+    EXPECT_EQ(st.bytesWritten, seq * 188);
+    EXPECT_EQ(fs::file_size(dir / "rec.ts"), seq * 188);
+    fs::remove_all(dir);
 }

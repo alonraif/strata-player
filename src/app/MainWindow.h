@@ -94,6 +94,7 @@ private:
 
     PlayerBridge* m_bridge = nullptr;
     VideoWidget* m_video = nullptr;
+    QString comboUrl() const;
     QTabWidget* m_tabs = nullptr;
     TsAnalyzerView* m_ts = nullptr;
     GraphsView* m_graphs = nullptr;

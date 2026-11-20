@@ -25,6 +25,7 @@ private:
     QLineEdit *m_host, *m_path, *m_pass, *m_url;
     QSpinBox *m_port, *m_latency;
     QCheckBox *m_hw;
+    QComboBox *m_deint;
     QFormLayout* m_form;
     QLabel* m_hint;
     bool m_updating = false;

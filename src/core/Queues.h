@@ -1,5 +1,6 @@
 #pragma once
 // Bounded queues between the pipeline threads. Private to lpcore.
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -59,6 +60,19 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         for (auto& it : q_) it.release();
         q_.clear();
+        bytes_ = 0;
+        packets_ = 0;
+        sumDur_ = 0;
+    }
+    // Drops queued media packets but keeps control items (Reconfig / Flush / Eof) in order.
+    void clearPackets() {
+        std::lock_guard<std::mutex> lk(m_);
+        std::deque<PktItem> keep;
+        for (auto& it : q_) {
+            if (it.kind == PktItem::Packet) it.release();
+            else keep.push_back(std::move(it));
+        }
+        q_.swap(keep);
         bytes_ = 0;
         packets_ = 0;
         sumDur_ = 0;

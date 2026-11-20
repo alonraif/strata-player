@@ -38,6 +38,7 @@
 #include "GraphsView.h"
 #include "InspectorPanel.h"
 #include "OpenSourceDialog.h"
+#include "MultiviewWindow.h"
 #include "PlayerBridge.h"
 #include "RecorderPanel.h"
 #include "ReportView.h"
@@ -265,6 +266,7 @@ void MainWindow::buildMenus() {
     auto* a = mf->addAction(tr("Open file..."), this, &MainWindow::openFileDialog, QKeySequence::Open);
     Q_UNUSED(a);
     mf->addAction(tr("Open URL..."), QKeySequence(Qt::CTRL | Qt::Key_L), this, &MainWindow::openUrlDialog);
+    mf->addAction(tr("Multiviewer..."), QKeySequence(Qt::CTRL | Qt::Key_M), this, [this] { openMultiviewer(); });
     m_recentMenu = mf->addMenu(tr("Recent"));
     rebuildRecentMenu();
     m_actReopen = mf->addAction(tr("Reopen last source"), this, &MainWindow::reopenLastSource);
@@ -914,6 +916,20 @@ void MainWindow::reopenLastSource() {
 }
 
 // ---- polish: multi-window / help --------------------------------------------------------------
+
+MultiviewWindow* MainWindow::openMultiviewer() {
+    auto* mv = new MultiviewWindow;
+    mv->setAttribute(Qt::WA_DeleteOnClose);
+    // "Open in player window" from a tile: an independent full player on that source
+    connect(mv, &MultiviewWindow::openInPlayerRequested, this, [](const QString& url) {
+        auto* w = new MainWindow;
+        w->setAttribute(Qt::WA_DeleteOnClose);
+        w->show();
+        w->openSource(url);
+    });
+    mv->show();
+    return mv;
+}
 
 MainWindow* MainWindow::newWindow() {
     // Each window owns its PlayerBridge/Player (child QObject); WA_DeleteOnClose joins its threads when closed.

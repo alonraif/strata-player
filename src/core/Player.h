@@ -26,6 +26,7 @@
 #include "../analysis/MediaInfo.h"
 #include "../analysis/TsAnalyzer.h"
 #include "AudioOutput.h"
+#include "SharedClock.h"
 #include "Frames.h"
 
 namespace lp {
@@ -44,6 +45,15 @@ struct OpenOptions {
     // -1 auto = only frames flagged interlaced, 0 off, 1 force every frame. Needs convertRgba; the
     // scope image (VideoFrame::scope) and all metadata always come from the original decoded frame.
     int deinterlace = -1;
+    // Multiviewer: present against a clock shared with other Players (frame pts == clock + offset)
+    // instead of this Player's own audio/system clock. Live sources normally stay unsynced.
+    std::shared_ptr<SharedClock> sharedClock;
+    double clockOffsetSec = 0;
+    bool audioEnabled = true;        // false: decode audio (meters, onAudio) but don't open the device
+    bool computeScope = true;        // false: skip VideoFrame::scope (saves a scale per frame)
+    int maxOutputWidth = 0;          // >0: RGBA downscaled to at most this width (aspect kept)
+    int decoderThreads = 0;          // 0 = auto (all cores); multiviewer tiles cap it so one software
+                                     // decode can't starve the other tiles
     double prerollSeconds = 60.0;    // raw recorder ring buffer length (0 disables)
     double openTimeoutSec = 10.0;
     // Live network sources: when the input ends or errors, emit Warning "input lost, reconnecting",
@@ -109,7 +119,14 @@ public:
     void setPaused(bool paused);
     bool seek(double seconds);               // files only
     void setVolume(float v);
-    void setDeinterlace(int mode);           // -1 auto, 0 off, 1 force; applies from the next frame
+    void setDeinterlace(int mode);
+    // Multiviewer controls (thread-safe, take effect immediately):
+    void setSharedClock(std::shared_ptr<SharedClock> clock); // nullptr = own clock again
+    void setClockOffset(double sec);
+    void setAudioEnabled(bool enabled);      // the audible tile drives the shared clock
+    void setMaxOutputWidth(int px);
+    bool seekPts(double streamPts);          // seek to an absolute stream pts (files only)
+    double startTime() const;                // first video pts (else container start), NaN before open           // -1 auto, 0 off, 1 force; applies from the next frame
 
     bool startRecording(const RecordOptions& opts, std::string* error = nullptr);
     void stopRecording();

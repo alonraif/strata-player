@@ -27,6 +27,7 @@ class ScopesPanel;
 class TimelineWidget;
 class TsAnalyzerView;
 class VideoWidget;
+class MultiviewWindow;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -40,7 +41,8 @@ public:
     bool saveSessionTo(const QString& path, QString* err = nullptr);
     bool loadSessionFrom(const QString& path, QString* err = nullptr);
     void showShortcuts();
-    MainWindow* newWindow();                     // independent window with its own Player
+    MainWindow* newWindow();
+    MultiviewWindow* openMultiviewer();          // File > Multiviewer (Ctrl+M)                     // independent window with its own Player
 
 protected:
     void closeEvent(QCloseEvent*) override;

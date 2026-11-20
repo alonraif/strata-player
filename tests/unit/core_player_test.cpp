@@ -508,3 +508,77 @@ TEST(CoreRecorder, PrerollSeamIsByteExact) {
     EXPECT_EQ(fs::file_size(dir / "rec.ts"), seq * 188);
     fs::remove_all(dir);
 }
+
+TEST(CoreSharedClock, PlayPauseSeekDrive) {
+    lp::SharedClock c;
+    EXPECT_FALSE(c.valid());
+    EXPECT_TRUE(std::isnan(c.now()));
+    c.seek(10.0);
+    EXPECT_NEAR(c.now(), 10.0, 1e-6); // positioned but paused
+    c.play();
+    std::this_thread::sleep_for(200ms);
+    EXPECT_NEAR(c.now(), 10.2, 0.05);
+    c.pause();
+    const double p = c.now();
+    std::this_thread::sleep_for(100ms);
+    EXPECT_DOUBLE_EQ(c.now(), p);
+    c.play();
+    c.drive(c.now() + 1.0); // large error snaps
+    EXPECT_NEAR(c.now(), p + 1.0, 0.02);
+    const double before = c.now();
+    c.drive(before + 0.05); // small error is pulled in gently
+    EXPECT_LT(c.now() - before, 0.02);
+    const unsigned g = c.generation();
+    c.seek(0);
+    EXPECT_EQ(c.generation(), g + 1);
+}
+
+// Two Players on the same file presenting against one SharedClock stay within a frame of each
+// other; a clock offset shifts one of them by exactly that offset.
+TEST_F(CoreMedia, SharedClockKeepsPlayersInSync) {
+    lptest::MediaSpec spec;
+    spec.path = (dir / "sync6s.ts").string();
+    spec.seconds = 6.0;
+    spec.width = 640;
+    spec.height = 360;
+    ASSERT_EQ(lptest::makeMedia(spec), "");
+    for (double extra : {0.0, 0.5}) {
+        auto clock = std::make_shared<lp::SharedClock>();
+        Collector ca, cb;
+        lp::Player a(&ca, lp::makeNullAudioOutput(true)), b(&cb, lp::makeNullAudioOutput(true));
+        lp::OpenOptions o;
+        o.url = spec.path;
+        o.convertRgba = false;
+        o.computeScope = false;
+        o.sharedClock = clock;
+        lp::OpenOptions ob = o;
+        ob.audioEnabled = false; // only A is audible -> A drives the clock
+        ASSERT_TRUE(a.open(o));
+        ASSERT_TRUE(b.open(ob));
+        ASSERT_TRUE(ca.waitFor(lp::PlayerState::Playing, 10));
+        ASSERT_TRUE(cb.waitFor(lp::PlayerState::Playing, 10));
+        a.setClockOffset(a.startTime());
+        b.setClockOffset(b.startTime() + extra); // B shows media `extra` seconds later
+        clock->seek(0);
+        clock->play();
+        std::this_thread::sleep_for(800ms);
+        double maxErr = 0;
+        int samples = 0;
+        for (int i = 0; i < 50; ++i) { // 2.5 s
+            std::this_thread::sleep_for(50ms);
+            const double pa = a.stats().position - a.startTime(), pb = b.stats().position - b.startTime();
+            if (std::isnan(pa) || std::isnan(pb)) continue;
+            maxErr = std::max(maxErr, std::fabs((pb - pa) - extra));
+            ++samples;
+        }
+        const auto sa = a.stats(), sb = b.stats();
+        a.close();
+        b.close();
+        EXPECT_GT(samples, 40);
+        EXPECT_LE(maxErr, 0.045) << "offset " << extra; // one frame at 25 fps + sampling slack
+        // with an offset B legitimately skips the first `extra` seconds (late frames are dropped)
+        if (extra == 0.0) EXPECT_LE(sa.videoFramesDropped + sb.videoFramesDropped, 2u);
+        else EXPECT_LE(sa.videoFramesDropped, 1u);
+        std::cerr << "offset " << extra << ": max sync error " << maxErr * 1000 << " ms, drops A=" << sa.videoFramesDropped << " B=" << sb.videoFramesDropped << "\n";
+    }
+}

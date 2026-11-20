@@ -22,6 +22,7 @@ public:
 } // namespace
 #include <QTimer>
 #include "MainWindow.h"
+#include "MultiviewWindow.h"
 
 static void applyDarkPalette(QApplication& app) {
     app.setStyle(new AppStyle(QStyleFactory::create("Fusion")));
@@ -72,10 +73,31 @@ int main(int argc, char** argv) {
     selftestMw.setFlags(QCommandLineOption::HiddenFromHelp);
     QCommandLineOption selftestPolish("selftest-polish", "Self test: snapshot (file + clipboard), session save/load round trip, shortcuts dialog; arg = output dir.", "dir");
     selftestPolish.setFlags(QCommandLineOption::HiddenFromHelp);
-    cli.addOptions({shot, quitAfter, noHw, tab, record, selftestMw, selftestPolish});
+    QCommandLineOption selftestMv("selftest-multiview", "Self test: multiviewer with the positional URLs (up to 4), synced by start; "
+                                  "prints per-tile stats and sync spread, saves a composed screenshot, quits.");
+    selftestMv.setFlags(QCommandLineOption::HiddenFromHelp);
+    QCommandLineOption mvMode("mv-mode", "Multiviewer self test sync mode: unsynced | start | timecode.", "mode", "start");
+    mvMode.setFlags(QCommandLineOption::HiddenFromHelp);
+    QCommandLineOption mvSeconds("mv-seconds", "Multiviewer self test duration.", "sec", "6");
+    mvSeconds.setFlags(QCommandLineOption::HiddenFromHelp);
+    QCommandLineOption mvOut("mv-out", "Multiviewer self test screenshot path.", "png", "multiview.png");
+    mvOut.setFlags(QCommandLineOption::HiddenFromHelp);
+    cli.addOptions({shot, quitAfter, noHw, tab, record, selftestMw, selftestPolish, selftestMv, mvMode, mvSeconds, mvOut});
     cli.addPositionalArgument("url", "File or URL to open", "[url]");
     cli.process(app);
 
+    if (cli.isSet(selftestMv)) {
+        auto* mv = new MultiviewWindow;
+        mv->setAttribute(Qt::WA_DeleteOnClose);
+        mv->show();
+        const QString m = cli.value(mvMode);
+        const auto mode = m == "unsynced" ? MultiviewWindow::Unsynced : m == "timecode" ? MultiviewWindow::SyncTimecode : MultiviewWindow::SyncStart;
+        mv->runSelfTest(cli.positionalArguments(), mode, cli.value(mvSeconds).toDouble(), cli.value(mvOut));
+        const int rc = app.exec();
+        for (QWidget* t : QApplication::topLevelWidgets())
+            if (qobject_cast<MultiviewWindow*>(t)) delete t;
+        return rc;
+    }
     // Heap-allocated so it can be closed independently of other windows (File > New window);
     // the app quits when the last window closes (default quitOnLastWindowClosed).
     QPointer<MainWindow> wp(new MainWindow);
@@ -142,6 +164,6 @@ int main(int argc, char** argv) {
     // alive so every Player joins its threads before static teardown.
     const auto tops = QApplication::topLevelWidgets();
     for (QWidget* t : tops)
-        if (qobject_cast<MainWindow*>(t)) delete t;
+        if (qobject_cast<MainWindow*>(t) || qobject_cast<MultiviewWindow*>(t)) delete t;
     return rc;
 }

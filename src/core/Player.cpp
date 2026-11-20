@@ -181,6 +181,27 @@ struct Player::Impl {
     double audioWriteTime = 0;
     std::atomic<bool> audioOutputOk{false};
     std::atomic<int> deintMode{-1};
+    // multiviewer
+    std::shared_ptr<SharedClock> sharedClock;   // guarded by clockMutex
+    std::atomic<double> clockOffset{0};
+    std::atomic<bool> audioEnabled{true};
+    std::atomic<bool> audioEnableReq{false};
+    std::atomic<int> maxOutW{0};
+    std::atomic<double> startTimeSec{NAN};
+    std::atomic<double> containerStartSec{0};
+    std::shared_ptr<SharedClock> getSharedClock() {
+        std::lock_guard<std::mutex> lk(clockMutex);
+        return sharedClock;
+    }
+    // Clock used to pace audio when no device consumes it.
+    double paceClock() {
+        std::lock_guard<std::mutex> lk(clockMutex);
+        if (sharedClock) {
+            const double s = sharedClock->now();
+            return std::isnan(s) ? NAN : s + clockOffset.load();
+        }
+        return sys.get();
+    }
     double lastAudioRetry = 0;  // audio thread
     std::atomic<double> lastPresentedPts{NAN};
     // after a seek: audio is dropped until the first video frame so both restart together
@@ -514,6 +535,12 @@ struct Player::Impl {
         if (videoIdx >= 0 && (fmt->streams[videoIdx]->disposition & AV_DISPOSITION_ATTACHED_PIC)) videoIdx = -1;
         if (videoIdx < 0) videoIdx = -1;
         if (audioIdx < 0) audioIdx = -1;
+        containerStartSec = fmt->start_time != AV_NOPTS_VALUE ? fmt->start_time / (double)AV_TIME_BASE : 0.0;
+        {
+            double st0 = NAN;
+            if (videoIdx >= 0) st0 = tsToSec(fmt->streams[videoIdx]->start_time, fmt->streams[videoIdx]->time_base);
+            startTimeSec = std::isnan(st0) ? containerStartSec.load() : st0;
+        }
         refreshInfo(true, false);
 
         if (videoIdx >= 0) videoParSig = parSig(videoIdx);
@@ -856,7 +883,7 @@ struct Player::Impl {
         avcodec_parameters_to_context(vd.ctx, vd.par);
         vd.ctx->pkt_timebase = vd.tb;
         vd.ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
-        vd.ctx->thread_count = 0;
+        vd.ctx->thread_count = std::max(0, opts.decoderThreads);
         // frame threading adds (threads x frame) of decode latency, which a live source can't absorb
         if (live.load()) vd.ctx->thread_type = FF_THREAD_SLICE;
         bool hw = false;
@@ -1009,16 +1036,22 @@ struct Player::Impl {
     void convertToRgba(VideoDecoder& vd, const AVFrame* src, VideoFrame& vf) {
         const int w = src->width, h = src->height;
         if (w <= 0 || h <= 0) return;
-        vd.swsRgba = sws_getCachedContext(vd.swsRgba, w, h, (AVPixelFormat)src->format, w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        int ow = w, oh = h;
+        const int mw = maxOutW.load();
+        if (mw > 16 && w > mw) { // tile-sized output: less to convert and upload
+            ow = mw & ~1;
+            oh = std::max(2, (int)std::lround((double)h * ow / w) & ~1);
+        }
+        vd.swsRgba = sws_getCachedContext(vd.swsRgba, w, h, (AVPixelFormat)src->format, ow, oh, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
         if (!vd.swsRgba) return;
         sws_setColorspaceDetails(vd.swsRgba, sws_getCoefficients(swsColorspace(src)), isFullRange(src) ? 1 : 0, sws_getCoefficients(SWS_CS_DEFAULT), 1, 0,
                                  1 << 16, 1 << 16);
-        vf.rgba.resize((size_t)w * h * 4);
+        vf.rgba.resize((size_t)ow * oh * 4);
         uint8_t* dst[4] = {vf.rgba.data(), nullptr, nullptr, nullptr};
-        int dstStride[4] = {w * 4, 0, 0, 0};
+        int dstStride[4] = {ow * 4, 0, 0, 0};
         sws_scale(vd.swsRgba, src->data, src->linesize, 0, h, dst, dstStride);
-        vf.width = w;
-        vf.height = h;
+        vf.width = ow;
+        vf.height = oh;
     }
 
     // Moves deinterlaced pictures out of the filter onto their (FIFO-matched) pending frames.
@@ -1147,8 +1180,8 @@ struct Player::Impl {
             int sh = std::max(2, (int)std::lround((double)h * sw / w));
             sw &= ~1;
             sh &= ~1;
-            vd.swsScope = sws_getCachedContext(vd.swsScope, w, h, sfmt, sw, sh, AV_PIX_FMT_YUV444P, SWS_BILINEAR, nullptr, nullptr, nullptr);
-            if (vd.swsScope && sw > 0 && sh > 0) {
+            if (opts.computeScope) vd.swsScope = sws_getCachedContext(vd.swsScope, w, h, sfmt, sw, sh, AV_PIX_FMT_YUV444P, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            if (opts.computeScope && vd.swsScope && sw > 0 && sh > 0) {
                 sws_setColorspaceDetails(vd.swsScope, srcCoef, srcRange, srcCoef, srcRange, 0, 1 << 16, 1 << 16);
                 auto img = std::make_shared<YuvImage>();
                 img->width = sw;
@@ -1261,6 +1294,9 @@ struct Player::Impl {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
+            if (auto sc = getSharedClock()) {
+                if (presentShared(fi, *sc, frameDur)) continue;
+            }
             bool audioMaster = false;
             double clk = masterClock(audioMaster);
             if (std::isnan(clk)) {
@@ -1313,6 +1349,43 @@ struct Player::Impl {
             frameQ.popFront();
             present(fi.frame, diff);
         }
+    }
+
+    // Presentation against a SharedClock (multiviewer synced mode). Returns true if the frame was
+    // handled (presented, dropped or waited on); the caller then loops.
+    bool presentShared(const FrameItem& fi, SharedClock& sc, double frameDur) {
+        const double pts = fi.frame->pts;
+        const double off = clockOffset.load();
+        if (!sc.valid()) { // clock not started yet: show the first picture, then hold
+            if (presentedSinceSync == 0) {
+                frameQ.popFront();
+                present(fi.frame, 0);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return true;
+        }
+        bool audioMaster = false;
+        double clk = masterClock(audioMaster);
+        if (audioMaster) {
+            if (std::getenv("LP_DEBUG_SYNC")) fprintf(stderr, "[drive] audio=%.3f shared=%.3f err=%.3f\n", clk - off, sc.now(), clk - off - sc.now());
+            sc.drive(clk - off); // the audible tile keeps lip-sync and drives everyone
+        }
+        else clk = sc.now() + off;
+        const double diff = pts - clk;
+        if (diff > 0.002) { // early (possibly by a lot: tiles start at different media times)
+            std::this_thread::sleep_for(std::chrono::microseconds((int64_t)(std::min(diff, 0.01) * 1e6)));
+            return true;
+        }
+        if (diff < -frameDur && frameQ.size() > 1) {
+            frameQ.popFront();
+            std::lock_guard<std::mutex> lk(statsMutex);
+            st.videoFramesDropped++;
+            return true;
+        }
+        frameQ.popFront();
+        present(fi.frame, diff);
+        return true;
     }
 
     void present(const std::shared_ptr<VideoFrame>& f, double diff) {
@@ -1370,8 +1443,8 @@ struct Player::Impl {
         }
         meter.configure(ad.inRate, ad.outChannels, ad.names);
         audioOut->close();
-        const bool ok = opts.realtime && audioOut->open(ad.inRate, ad.outChannels);
-        if (opts.realtime && !ok) emitSimple(EventType::Warning, "audio output unavailable - playing video only on system clock");
+        const bool ok = opts.realtime && audioEnabled.load() && audioOut->open(ad.inRate, ad.outChannels);
+        if (opts.realtime && audioEnabled.load() && !ok) emitSimple(EventType::Warning, "audio output unavailable - playing video only on system clock");
         if (!ok) audioClockReady = true, lastAudioRetry = steadyNow();
         if (ok) audioOut->setPaused(paused.load());
         audioOutputOk = ok;
@@ -1485,7 +1558,27 @@ struct Player::Impl {
         if (listener) listener->onAudio(block);
         if (!opts.realtime) return;
 
+        if (!audioEnabled.load() && audioOutputOk.load()) { // muted tile: release the device
+            audioOut->close();
+            audioOutputOk = false;
+            std::lock_guard<std::mutex> lk(clockMutex);
+            audioWrittenPts = NAN;
+        } else if (audioEnabled.load() && !audioOutputOk.load() && audioEnableReq.exchange(false)) {
+            if (audioOut->open(ad.inRate, ad.outChannels)) {
+                audioOut->setPaused(paused.load());
+                audioOutputOk = true;
+            }
+        }
         if (audioOutputOk.load()) {
+            // synced: the audible tile waits until the shared clock runs, then catches up to it
+            if (auto sc = getSharedClock()) {
+                while (!abortReq && serial.load() == mySerial && (!sc->valid() || sc->paused()))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                // The device paces the audible tile and its audio clock drives the shared clock; only
+                // skip audio that is far behind (e.g. right after a synced seek / driver change).
+                const double s = sc->now() + clockOffset.load();
+                if (!std::isnan(block->pts) && !std::isnan(s) && block->pts + (double)got / ad.inRate < s - 0.5) return;
+            }
             size_t off = 0;
             const size_t frames = (size_t)got;
             double stalledSince = 0;
@@ -1517,7 +1610,7 @@ struct Player::Impl {
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
             }
-        } else if (!abortReq && steadyNow() - lastAudioRetry > 5.0) {
+        } else if (!abortReq && audioEnabled.load() && steadyNow() - lastAudioRetry > 5.0) {
             // retry the device every 5 s (USB headset re-plugged, default device switched back...)
             lastAudioRetry = steadyNow();
             if (audioOut->open(ad.inRate, ad.outChannels)) {
@@ -1530,11 +1623,7 @@ struct Player::Impl {
             // no device: pace roughly against the system clock so onAudio stays near real time
             for (;;) {
                 if (abortReq || serial.load() != mySerial) break;
-                double clk;
-                {
-                    std::lock_guard<std::mutex> lk(clockMutex);
-                    clk = sys.get();
-                }
+                const double clk = paceClock();
                 if (std::isnan(clk) || block->pts - clk < 0.2 || std::fabs(block->pts - clk) > kAvNoSyncThreshold) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
@@ -1633,6 +1722,14 @@ bool Player::open(const OpenOptions& opts) {
         return false;
     }
     d->deintMode = opts.deinterlace;
+    {
+        std::lock_guard<std::mutex> lk(d->clockMutex);
+        d->sharedClock = opts.sharedClock;
+    }
+    d->clockOffset = opts.clockOffsetSec;
+    d->audioEnabled = opts.audioEnabled;
+    d->maxOutW = opts.maxOutputWidth;
+    d->startTimeSec = NAN;
     d->teeMode = d->src.mode == InputMode::TeeTs || d->src.mode == InputMode::RtpTs;
     d->rtpMode = d->src.mode == InputMode::RtpTs;
     // pre-roll only makes sense for sources read at (roughly) real-time rate
@@ -1664,6 +1761,23 @@ bool Player::seek(double seconds) {
     d->seekReq = true;
     return true;
 }
+
+void Player::setSharedClock(std::shared_ptr<SharedClock> clock) {
+    std::lock_guard<std::mutex> lk(d->clockMutex);
+    d->sharedClock = std::move(clock);
+    d->sys.invalidate(); // own clock re-anchors on the next frame when detached
+}
+void Player::setClockOffset(double sec) { d->clockOffset = sec; }
+void Player::setAudioEnabled(bool enabled) {
+    d->audioEnabled = enabled;
+    if (enabled) d->audioEnableReq = true;
+}
+void Player::setMaxOutputWidth(int px) { d->maxOutW = std::max(0, px); }
+bool Player::seekPts(double streamPts) {
+    if (std::isnan(streamPts)) return false;
+    return seek(streamPts - d->containerStartSec.load());
+}
+double Player::startTime() const { return d->startTimeSec.load(); }
 
 void Player::setDeinterlace(int mode) { d->deintMode = std::clamp(mode, -1, 1); }
 

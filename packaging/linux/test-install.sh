@@ -21,12 +21,12 @@ echo "=== fresh $(. /etc/os-release; echo $PRETTY_NAME) $(uname -m) ==="
 if [ $FMT = deb ]; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq /out/liveu-player_*.deb >/dev/null
+  apt-get install -y -qq /out/liveu-player_*_$(dpkg --print-architecture).deb >/dev/null
   dpkg -s liveu-player | grep -E "^(Version|Depends)"
 else
   dnf -y -q install epel-release >/dev/null
   dnf -y -q config-manager --set-enabled crb 2>/dev/null || dnf -y -q install dnf-plugins-core >/dev/null
-  dnf -y -q install /out/liveu-player-*.rpm >/dev/null
+  dnf -y -q install /out/liveu-player-*.$(uname -m).rpm >/dev/null
   rpm -qi liveu-player | grep -E "^(Version|Architecture|Size)"
   echo "-- Requires:"; rpm -qR liveu-player | grep -vE "^rpmlib|^/bin/sh|^(libc|libm|libdl|libpthread|ld-linux|libgcc_s|libstdc\+\+)" | head -30
 fi

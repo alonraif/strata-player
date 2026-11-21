@@ -77,7 +77,10 @@ if (-not $SkipTests) {
   Write-Host "== ctest"
   $env:PATH = "$Installed\bin;$env:PATH"
   $env:QT_QPA_PLATFORM = "offscreen"
-  Invoke-Native "ctest" { ctest --test-dir $BuildDir --output-on-failure }
+  $ctestArgs = @("--test-dir", $BuildDir, "--output-on-failure")
+  # same option as the Linux build scripts: skip known-bad tests, e.g. timing benchmarks on slow CI runners
+  if ($env:CTEST_EXCLUDE_REGEX) { $ctestArgs += @("-E", $env:CTEST_EXCLUDE_REGEX) }
+  Invoke-Native "ctest" { ctest @ctestArgs }
 }
 
 # --- stage: install, windeployqt, FFmpeg + dependency DLLs, license

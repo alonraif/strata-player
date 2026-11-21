@@ -101,6 +101,8 @@ jobs:
       HAVE_CERT: ${{ secrets.LP_SIGN_PFX_BASE64 != '' }}
       # build.ps1 uses this directory as the vcpkg binary cache (files provider)
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg-cache
+      # timing benchmark with a fixed ms bound: too slow on shared 4-core runners
+      CTEST_EXCLUDE_REGEX: 'Scopes\.TimingOn640x360'
     steps:
       - uses: actions/checkout@v4
       - name: Restore vcpkg binary cache

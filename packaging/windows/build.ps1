@@ -43,6 +43,13 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
   Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
   Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
 }
+# Ninja: the one on PATH, else the copy Visual Studio ships with its "C++ CMake tools" component
+if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
+  $vsRoot = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+  $vsNinja = Join-Path $vsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+  if (Test-Path (Join-Path $vsNinja "ninja.exe")) { $env:PATH = "$vsNinja;$env:PATH" }
+  else { throw "ninja.exe not found: winget install Ninja-build.Ninja, or add the VS 'C++ CMake tools' component" }
+}
 
 # --- vcpkg
 if (-not $VcpkgRoot) { $VcpkgRoot = Join-Path $Repo "vcpkg" }

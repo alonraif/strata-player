@@ -9,7 +9,7 @@
     {
       "name": "qtbase",
       "default-features": false,
-      "features": [ "concurrent", "gui", "network", "widgets", "opengl", "png", "jpeg", "harfbuzz", "freetype", "fontconfig" ]
+      "features": [ "concurrent", "gui", "network", "widgets", "opengl", "png", "jpeg", "harfbuzz", "freetype" ]
     },
     { "name": "qtmultimedia", "default-features": false, "features": [ "ffmpeg" ] },
     {

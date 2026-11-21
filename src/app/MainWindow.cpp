@@ -610,6 +610,8 @@ void MainWindow::buildToolbar() {
     m_pill->setHistory(QSettings().value("history").toStringList());
     connect(m_pill, &SourcePill::openRequested, this, [this](const QString& u) { openSource(u); });
     connect(m_pill, &SourcePill::moreOptionsRequested, this, [this](const QString& u) { openUrlDialog(u); });
+    connect(m_pill, &SourcePill::browseRequested, this, &MainWindow::openFileDialog);
+    connect(m_pill, &SourcePill::clearHistoryRequested, this, &MainWindow::clearHistory);
     left->addWidget(m_pill, 1);
     left->addStretch(0);
     grid->addLayout(left, 0, 0, Qt::AlignLeft | Qt::AlignVCenter);
@@ -676,7 +678,7 @@ void MainWindow::buildMenus() {
     mf->addAction(m_actOpenUrl);
     mf->addAction(m_actOpenAdvanced);
     mf->addAction(m_actMultiview);
-    mf->addMenu(m_recentMenu);
+    m_recentMenuFile = mf->addMenu(Icons::get(QStringLiteral("history")), tr("Recent"));
     rebuildRecentMenu();
     m_actReopen = mf->addAction(Icons::get(QStringLiteral("history")), tr("Reopen last source"), this, &MainWindow::reopenLastSource);
     {
@@ -922,25 +924,32 @@ void MainWindow::addHistory(const QString& s) {
 }
 
 void MainWindow::rebuildRecentMenu() {
-    if (!m_recentMenu) return;
-    m_recentMenu->clear();
     const QStringList h = QSettings().value("history").toStringList();
-    for (const auto& s : h) {
-        const bool file = SourcePill::protocol(s) == QLatin1String("FILE");
-        QAction* a = m_recentMenu->addAction(Icons::get(file ? QStringLiteral("file-video") : QStringLiteral("radio")),
-                                             SourcePill::shortName(s), this, [this, s] { openSource(s); });
-        a->setToolTip(redacted(s));
+    for (QMenu* m : {m_recentMenu, m_recentMenuFile}) {
+        if (!m) continue;
+        m->clear();
+        m->setToolTipsVisible(true);
+        for (const auto& s : h) {
+            const bool file = SourcePill::protocol(s) == QLatin1String("FILE");
+            QString label = SourcePill::shortName(s);
+            label.replace(QLatin1Char('&'), QStringLiteral("&&"));   // file names with '&' aren't mnemonics
+            QAction* a = m->addAction(Icons::get(file ? QStringLiteral("file-video") : QStringLiteral("radio")), label, this,
+                                      [this, s] { openSource(s); });
+            a->setToolTip(redacted(s));
+        }
+        if (!h.isEmpty()) {
+            m->addSeparator();
+            m->addAction(Icons::get(QStringLiteral("x")), tr("Clear history"), this, &MainWindow::clearHistory);
+        }
+        m->setEnabled(!h.isEmpty());
     }
-    if (!h.isEmpty()) {
-        m_recentMenu->addSeparator();
-        m_recentMenu->addAction(Icons::get(QStringLiteral("x")), tr("Clear history"), this, [this] {
-            QSettings().remove("history");
-            m_pill->setHistory({});
-            m_video->setRecentSources({});
-            rebuildRecentMenu();
-        });
-    }
-    m_recentMenu->setEnabled(!h.isEmpty());
+}
+
+void MainWindow::clearHistory() {
+    QSettings().remove("history");
+    m_pill->setHistory({});
+    m_video->setRecentSources({});
+    rebuildRecentMenu();
 }
 
 // ---- open -----------------------------------------------------------------------------------------
@@ -1439,7 +1448,7 @@ void MainWindow::setupCommandPalette() {
         std::function<void(QMenu*)> walk = [&](QMenu* m) {
             for (QAction* a : m->actions()) {
                 if (a->isSeparator()) continue;
-                if (QMenu* sub = a->menu()) { if (sub != m_wsMenu && sub != m_recentMenu) walk(sub); continue; }
+                if (QMenu* sub = a->menu()) { if (sub != m_wsMenu && sub != m_recentMenu && sub != m_recentMenuFile) walk(sub); continue; }
                 if (a == m_actPalette) continue;
                 (panelActs.contains(a) ? panels : actions) << a;
             }

@@ -1,16 +1,19 @@
 #include "SourcePill.h"
-#include <QComboBox>
+#include <QDir>
 #include <QFileInfo>
-#include <QFrame>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
 #include <QScreen>
+#include <QStyledItemDelegate>
 #include <QUrl>
 #include <QVBoxLayout>
+#include "SourcePopover.h"
 #include "core/Player.h"
 #include "theme/Icons.h"
 #include "theme/Theme.h"
@@ -92,11 +95,7 @@ void SourcePill::setState(const QString& text, Chip::Kind kind, const QString& g
 
 void SourcePill::setHistory(const QStringList& realUrls) {
     m_history = realUrls;
-    if (m_combo) {
-        m_combo->clear();
-        for (const auto& u : m_history) m_combo->addItem(redacted(u), u);
-        m_combo->setCurrentIndex(-1);
-    }
+    if (m_pop) m_pop->setHistory(m_history, m_url);
 }
 
 QSize SourcePill::sizeHint() const {
@@ -154,87 +153,15 @@ void SourcePill::paintEvent(QPaintEvent*) {
     p.drawText(QRectF(x, r.top(), right - x, r.height()), Qt::AlignVCenter | Qt::AlignLeft, name);
 }
 
-QString SourcePill::comboUrl() const {
-    if (!m_combo) return {};
-    const QString s = m_combo->currentText().trimmed();
-    const int i = m_combo->findText(s);
-    if (i >= 0 && m_combo->itemData(i).isValid()) return m_combo->itemData(i).toString();
-    return s;
-}
-
-void SourcePill::buildPopover() {
-    m_pop = new QFrame(this, Qt::Popup);
-    m_pop->setObjectName(QStringLiteral("sourcePopover"));
-    m_pop->setAttribute(Qt::WA_StyledBackground);
-    auto restyle = [this] {
-        const Theme::Tokens& t = Theme::tok();
-        m_pop->setStyleSheet(QStringLiteral("#sourcePopover { background: %1; border: 1px solid %2; border-radius: %3px; }")
-                                 .arg(t.bg2.name(), t.strokeStrong.name()).arg(Theme::rLg));
-    };
-    restyle();
-    connect(&Theme::instance(), &Theme::changed, m_pop, restyle);
-    auto* v = new QVBoxLayout(m_pop);
-    v->setContentsMargins(Theme::s3, Theme::s3, Theme::s3, Theme::s3);
-    v->setSpacing(Theme::s2);
-    auto* title = new QLabel(tr("Open source"));
-    title->setFont(Theme::font(Theme::FontRole::BodyStrong));
-    auto* hint = new QLabel(tr("File path or URL: srt://, udp://, rtp://, rtmp://, rtsp://, https://\u2026.m3u8, ndi://"));
-    hint->setProperty("role", "caption");
-    hint->setWordWrap(true);
-    m_combo = new QComboBox;
-    m_combo->setEditable(true);
-    m_combo->setInsertPolicy(QComboBox::NoInsert);
-    m_combo->setMinimumWidth(460);
-    m_combo->lineEdit()->setPlaceholderText(tr("Paste a URL or path, Enter to open"));
-    m_combo->lineEdit()->setClearButtonEnabled(true);
-    m_combo->setAccessibleName(tr("Source URL"));
-    for (const auto& u : m_history) m_combo->addItem(redacted(u), u);
-    m_combo->setCurrentIndex(-1);
-    auto* row = new QHBoxLayout;
-    row->setSpacing(Theme::s2);
-    auto* more = new QPushButton(tr("More options\u2026"));
-    more->setProperty("variant", "flat");
-    more->setToolTip(tr("Protocol presets, latency, passphrase, listener mode\u2026"));
-    auto* open = new QPushButton(tr("Open"));
-    open->setProperty("variant", "primary");
-    open->setDefault(true);
-    row->addWidget(more);
-    row->addStretch(1);
-    row->addWidget(open);
-    v->addWidget(title);
-    v->addWidget(m_combo);
-    v->addWidget(hint);
-    v->addLayout(row);
-
-    auto doOpen = [this] {
-        const QString u = comboUrl();
-        if (u.isEmpty()) return;
-        m_pop->hide();
-        emit openRequested(u);
-    };
-    connect(m_combo->lineEdit(), &QLineEdit::returnPressed, this, doOpen);
-    connect(m_combo, qOverload<int>(&QComboBox::activated), this, doOpen);
-    connect(open, &QPushButton::clicked, this, doOpen);
-    connect(more, &QPushButton::clicked, this, [this] {
-        const QString u = comboUrl();
-        m_pop->hide();
-        emit moreOptionsRequested(u);
-    });
-}
-
 void SourcePill::showPopover() {
-    if (!m_pop) buildPopover();
-    m_combo->setEditText(m_url.isEmpty() ? QString() : redacted(m_url));
-    // keep the real URL reachable when the text is the redacted current source
-    if (!m_url.isEmpty() && m_combo->findText(redacted(m_url)) < 0) m_combo->insertItem(0, redacted(m_url), m_url);
-    m_pop->adjustSize();
-    QPoint pos = mapToGlobal(QPoint(0, height() + Theme::s1));
-    if (QScreen* s = screen()) {
-        const QRect g = s->availableGeometry();
-        pos.setX(std::clamp(pos.x(), g.left() + 4, std::max(g.left() + 4, g.right() - m_pop->width() - 4)));
+    if (!m_pop) {
+        m_pop = new SourcePopover(this);
+        connect(m_pop, &SourcePopover::openRequested, this, &SourcePill::openRequested);
+        connect(m_pop, &SourcePopover::moreOptionsRequested, this, &SourcePill::moreOptionsRequested);
+        connect(m_pop, &SourcePopover::browseRequested, this, &SourcePill::browseRequested);
+        connect(m_pop, &SourcePopover::clearHistoryRequested, this, &SourcePill::clearHistoryRequested);
     }
-    m_pop->move(pos);
-    m_pop->show();
-    m_combo->lineEdit()->selectAll();
-    m_combo->setFocus(Qt::PopupFocusReason);
+    m_pop->setHistory(m_history, m_url);
+    m_pop->reset(m_url);
+    m_pop->popupBelow(this);
 }

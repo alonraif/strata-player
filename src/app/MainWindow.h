@@ -90,6 +90,7 @@ private:
     void saveLayout();
     void addHistory(const QString& s);
     void rebuildRecentMenu();
+    void clearHistory();
     void updateTransportUi();
     void updateRecButton(const lp::RecordingStatus& r);
     void applySettings();
@@ -160,7 +161,8 @@ private:
             *m_actMute = nullptr, *m_actVolUp = nullptr, *m_actVolDown = nullptr, *m_actBack = nullptr,
             *m_actFwd = nullptr, *m_actShuttleJ = nullptr, *m_actShuttleK = nullptr, *m_actShuttleL = nullptr,
             *m_actSettings = nullptr, *m_actMultiview = nullptr;
-    QMenu* m_recentMenu = nullptr;
+    QMenu* m_recentMenu = nullptr;       // under the toolbar Open button
+    QMenu* m_recentMenuFile = nullptr;   // File menu (a QMenu cannot live in two native menus on macOS)
     QMenu* m_deintMenu = nullptr;
     CommandPalette* m_palette = nullptr;
     QAction* m_actPalette = nullptr;

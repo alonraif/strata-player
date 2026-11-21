@@ -1,7 +1,8 @@
 #pragma once
 // SourcePill: compact "what is playing" control for the toolbar - protocol tag, short source name and a state
-// chip (LIVE / FILE / OPENING / ERROR). Clicking it opens a popover with an editable URL field (history, Enter
-// to open) and a "More options..." link to the full open-stream dialog.
+// chip (LIVE / FILE / OPENING / ERROR). Clicking it opens a popover: a URL field (Enter opens it), the recent
+// sources list below it (type to filter, Up/Down to pick, click or Enter to open), and footer links to the
+// file picker and the full open-stream dialog.
 //
 //   auto* pill = new SourcePill;
 //   pill->setHistory(QSettings().value("history").toStringList());   // real URLs, shown redacted
@@ -14,8 +15,7 @@
 #include <QStringList>
 #include "Chip.h"
 
-class QComboBox;
-class QFrame;
+class SourcePopover;
 
 class SourcePill : public QAbstractButton {
     Q_OBJECT
@@ -40,6 +40,8 @@ public:
 signals:
     void openRequested(const QString& url);
     void moreOptionsRequested(const QString& currentText);
+    void browseRequested();
+    void clearHistoryRequested();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -47,13 +49,10 @@ protected:
     void leaveEvent(QEvent*) override;
 
 private:
-    QString comboUrl() const;
-    void buildPopover();
 
     QString m_url, m_name, m_proto, m_stateText, m_stateGlyph;
     Chip::Kind m_stateKind = Chip::Kind::Neutral;
     QStringList m_history;
     bool m_hover = false;
-    QFrame* m_pop = nullptr;
-    QComboBox* m_combo = nullptr;
+    SourcePopover* m_pop = nullptr;
 };

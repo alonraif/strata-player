@@ -13,6 +13,10 @@
 #include "app/MainWindow.h"
 #include "theme/Theme.h"
 #include "widgets/CommandPalette.h"
+#include "widgets/SourcePill.h"
+#include <QKeyEvent>
+#include <QLineEdit>
+#include "widgets/SourcePopover.h"
 
 namespace {
 void pump(int ms) {
@@ -74,6 +78,57 @@ void runDialogSelfTest(MainWindow* w, const QString& dir) {
         AboutDialog d(w);
         d.show();
         save(&d, dir, "about");
+    }
+    if (auto* pill = w->findChild<SourcePill*>()) {   // source popover: look + filter / keyboard / single-open
+        const QString oldSrc = pill->source();
+        const QString cur = "/Users/demo/Downloads/WhatsApp Video 2026-07-17 at 20.35.51.mp4";
+        pill->setHistory(st.value("history").toStringList());
+        pill->setSource(cur);
+        pill->blockSignals(true);   // the popover still emits; MainWindow must not actually open anything
+        auto check = [](bool ok, const char* what) { qInfo("selftest-dialogs: popover %s: %s", what, ok ? "OK" : "FAIL"); };
+        auto key = [](QWidget* to, int k) {
+            QKeyEvent e(QEvent::KeyPress, k, Qt::NoModifier);
+            QApplication::sendEvent(to, &e);
+        };
+        auto type = [](QLineEdit* e, const QString& t) { e->setText(t); emit e->textEdited(t); };
+        pill->showPopover();
+        if (auto* pop = pill->findChild<SourcePopover*>()) {
+            QStringList opened;
+            QObject::connect(pop, &SourcePopover::openRequested, pop, [&](const QString& u) { opened << u; });
+            save(pop, dir, "source-popover");
+            check(pop->visibleRowCount() == 5, "rows (history + current)");
+            type(pop->field(), "udp");
+            pump(50);
+            check(pop->visibleRowCount() == 1, "filter");
+            save(pop, dir, "source-popover-filter");
+            type(pop->field(), "zzz");
+            save(pop, dir, "source-popover-nomatch");
+            pop->hide();
+            pill->showPopover();
+            check(pop->field()->text() == SourcePill::redacted(cur), "reset to current");
+            check(pop->visibleRowCount() == 5, "filter cleared on reopen");
+            key(pop->field(), Qt::Key_Down);
+            key(pop->field(), Qt::Key_Down);
+            save(pop, dir, "source-popover-keys");
+            key(pop->field(), Qt::Key_Return);
+            key(pop->field(), Qt::Key_Return);   // second Enter must not open again
+            check(opened == QStringList{"srt://encoder.example.com:9000?mode=caller&latency=120000"}, "Enter opens highlighted row once, real URL");
+            opened.clear();
+            pill->showPopover();
+            type(pop->field(), "rtmp://live.example.com:1935/live/***");   // redacted text of a history entry
+            key(pop->field(), Qt::Key_Return);
+            check(opened == QStringList{"rtmp://live.example.com:1935/live/streamkey"}, "redacted text maps to real URL");
+            opened.clear();
+            pill->showPopover();
+            type(pop->field(), "udp://@:5000");
+            key(pop->field(), Qt::Key_Return);
+            check(opened == QStringList{"udp://@:5000"}, "typed URL opens");
+            pop->hide();
+        } else {
+            check(false, "exists");
+        }
+        pill->blockSignals(false);
+        pill->setSource(oldSrc);
     }
     if (auto* pal = w->findChild<CommandPalette*>()) {
         pal->popup(w);

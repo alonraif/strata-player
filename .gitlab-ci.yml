@@ -1,6 +1,6 @@
 # Strata Player CI for gitlab-rnd-ci.liveu-rnd.com (cs-tools/strata-player).
 #
-# Runs on every push to master, on merge requests, on v* tags and from "Run pipeline".
+# Runs on every push to main, on merge requests, on v* tags and from "Run pipeline".
 # The instance runners are Kubernetes pods (linux/arm64, tags docker + common-k8) that run jobs as a non-root
 # user, so the pipeline neither builds images nor installs packages: every job runs in a prebuilt image from this
 # project's registry ($CI_REGISTRY_IMAGE/<name>:$BUILDER_TAG):
@@ -21,7 +21,7 @@ workflow:
     - if: $CI_ENABLED != "1"
       when: never
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH == "master" && $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"
     - if: $CI_COMMIT_TAG =~ /^v\d+/
     - if: $CI_PIPELINE_SOURCE == "web"
 

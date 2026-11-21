@@ -102,7 +102,7 @@ binary caching and Inno Setup via Chocolatey), runs the unit tests, and uploads 
 on `v*` tags). Signing secrets are optional, see the comments at the top of the file.
 
 The main CI is `.gitlab-ci.yml` on gitlab-rnd-ci.liveu-rnd.com (`cs-tools/strata-player`). It is on hold: no pipeline runs until
-the project CI/CD variable `CI_ENABLED=1` is set (push the CI images first, below). Once enabled it runs on every push to `master`,
+the project CI/CD variable `CI_ENABLED=1` is set (push the CI images first, below). Once enabled it runs on every push to `main`,
 on merge requests, on `v*` tags and from Run pipeline. The instance runners are Kubernetes pods (linux/arm64) that run jobs as a
 non-root user, so the jobs run in prebuilt images from the project registry: the builder images compile, unit-test and package the
 Ubuntu .deb and Rocky .rpm, and the test images (clean distro + runtime dependencies + Xvfb) check that the package's dependencies

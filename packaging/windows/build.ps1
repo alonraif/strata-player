@@ -58,10 +58,9 @@ if (-not (Test-Path (Join-Path $VcpkgRoot "vcpkg.exe"))) {
   Invoke-Native "bootstrap vcpkg" { & (Join-Path $VcpkgRoot "bootstrap-vcpkg.bat") -disableMetrics }
 }
 $env:VCPKG_ROOT = $VcpkgRoot
-if (-not $env:VCPKG_DEFAULT_BINARY_CACHE) {
-  $env:VCPKG_DEFAULT_BINARY_CACHE = Join-Path $Repo ".vcpkg-cache"
-  New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-}
+if (-not $env:VCPKG_DEFAULT_BINARY_CACHE) { $env:VCPKG_DEFAULT_BINARY_CACHE = Join-Path $Repo ".vcpkg-cache" }
+# vcpkg rejects a cache path that does not exist (e.g. CI sets the variable but has no cache to restore yet)
+New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
 $Triplet = "x64-windows"   # dynamic DLLs: Qt is LGPL, FFmpeg GPL must stay replaceable
 
 # --- configure + build (manifest mode installs deps from vcpkg.json)

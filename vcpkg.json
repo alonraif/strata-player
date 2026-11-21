@@ -11,7 +11,8 @@
       "default-features": false,
       "features": [ "concurrent", "gui", "network", "widgets", "opengl", "png", "jpeg", "harfbuzz", "freetype" ]
     },
-    { "name": "qtmultimedia", "default-features": false, "features": [ "ffmpeg" ] },
+    { "name": "qtmultimedia", "default-features": false },
+    { "name": "qtsvg", "default-features": false },
     {
       "name": "ffmpeg",
       "default-features": false,

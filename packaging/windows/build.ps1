@@ -61,12 +61,13 @@ $env:VCPKG_ROOT = $VcpkgRoot
 if (-not $env:VCPKG_DEFAULT_BINARY_CACHE) { $env:VCPKG_DEFAULT_BINARY_CACHE = Join-Path $Repo ".vcpkg-cache" }
 # vcpkg rejects a cache path that does not exist (e.g. CI sets the variable but has no cache to restore yet)
 New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-$Triplet = "x64-windows"   # dynamic DLLs: Qt is LGPL, FFmpeg GPL must stay replaceable
+# dynamic DLLs (Qt is LGPL, FFmpeg GPL must stay replaceable), release only: halves the dependency build time
+$Triplet = "x64-windows-release"
 
 # --- configure + build (manifest mode installs deps from vcpkg.json)
 $cfg = @("-S", ".", "-B", $BuildDir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
          "-DCMAKE_TOOLCHAIN_FILE=$VcpkgRoot\scripts\buildsystems\vcpkg.cmake",
-         "-DVCPKG_TARGET_TRIPLET=$Triplet", "-DLP_BUILD_GUI=ON", "-DLP_BUILD_TESTS=ON")
+         "-DVCPKG_TARGET_TRIPLET=$Triplet", "-DVCPKG_HOST_TRIPLET=$Triplet", "-DLP_BUILD_GUI=ON", "-DLP_BUILD_TESTS=ON")
 if ($NdiSdkDir) { $cfg += "-DLP_NDI_SDK_DIR=$NdiSdkDir" }
 Invoke-Native "cmake configure" { cmake @cfg }
 $Installed = Join-Path (Resolve-Path $BuildDir) "vcpkg_installed\$Triplet"

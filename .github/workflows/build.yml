@@ -103,11 +103,12 @@ jobs:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg-cache
     steps:
       - uses: actions/checkout@v4
-      - name: vcpkg binary cache
-        uses: actions/cache@v4
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
         with:
           path: .vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
           restore-keys: vcpkg-${{ runner.os }}-
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
@@ -125,6 +126,13 @@ jobs:
           VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
           LP_SIGN_PASSWORD: ${{ secrets.LP_SIGN_PASSWORD }}
         run: packaging/windows/build.ps1
+      # saved even when the build fails, so the hours spent compiling Qt/FFmpeg are not lost
+      - name: Save vcpkg binary cache
+        if: always() && hashFiles('.vcpkg-cache/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
         with:
           name: strata-player-windows-x64

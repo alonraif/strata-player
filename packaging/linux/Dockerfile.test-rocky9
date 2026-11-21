@@ -1,0 +1,11 @@
+# CI test image for the Rocky Linux 9 .rpm (GitLab install:rocky9 job, which runs as a non-root user).
+# Clean rockylinux:9 (+ EPEL, CRB) plus the package's runtime dependencies and the test-only tools (Xvfb, Mesa).
+# The dependencies are pulled by installing the current .rpm and then removing just the package itself.
+# Build context: the out/ directory with strata-player-*.rpm (see push-ci-images.sh).
+FROM rockylinux:9
+COPY strata-player-*.rpm /tmp/
+RUN dnf -y install epel-release dnf-plugins-core && dnf config-manager --set-enabled crb \
+ && dnf -y install /tmp/strata-player-*.$(uname -m).rpm \
+      xorg-x11-server-Xvfb xorg-x11-xauth mesa-dri-drivers mesa-libEGL file cpio which \
+ && rpm -e --nodeps strata-player \
+ && rm -f /tmp/*.rpm && dnf clean all

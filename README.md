@@ -102,8 +102,17 @@ binary caching and Inno Setup via Chocolatey), runs the unit tests, and uploads 
 on `v*` tags). Signing secrets are optional, see the comments at the top of the file.
 
 The main CI is `.gitlab-ci.yml` on gitlab-rnd-ci.liveu-rnd.com (`cs-tools/strata-player`). It runs on every push to `master`,
-on merge requests, on `v*` tags and from Run pipeline. On the instance's Kubernetes runners (linux/arm64) it builds and unit-tests
-the Ubuntu .deb and Rocky .rpm inside builder images from the project registry, then installs each package in a clean
-`ubuntu:24.04` / `rockylinux:9` container and smoke-tests it. The builder images are rebuilt with Kaniko when
-`packaging/linux/Dockerfile.*` changes, or from Run pipeline with `REBUILD_IMAGES=1`. The macOS and Windows jobs switch on once
-runners tagged `macos` / `windows` exist and the project variables `MACOS_RUNNER=1` / `WINDOWS_RUNNER=1` are set.
+on merge requests, on `v*` tags and from Run pipeline. The instance runners are Kubernetes pods (linux/arm64) that run jobs as a
+non-root user, so the jobs run in prebuilt images from the project registry: the builder images compile, unit-test and package the
+Ubuntu .deb and Rocky .rpm, and the test images (clean distro + runtime dependencies + Xvfb) check that the package's dependencies
+resolve from the distro repositories, unpack it and run the ldd, `--probe` and `--screenshot` smoke tests. After changing a
+Dockerfile in `packaging/linux` or the package dependencies, rebuild and push the images from a machine with Docker:
+
+```sh
+docker login registry.liveu-rnd.com                           # once; GitLab user + token with write_registry
+packaging/linux/build-deb.sh && packaging/linux/build-rpm.sh  # the test images are made from these packages
+packaging/linux/push-ci-images.sh                             # tag = BUILDER_TAG in .gitlab-ci.yml
+```
+
+The macOS and Windows jobs switch on once runners tagged `macos` / `windows` exist and the project variables
+`MACOS_RUNNER=1` / `WINDOWS_RUNNER=1` are set.

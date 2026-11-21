@@ -1,13 +1,14 @@
 # Strata Player CI for gitlab-rnd-ci.liveu-rnd.com (cs-tools/strata-player).
 #
 # Runs on every push to master, on merge requests, on v* tags and from "Run pipeline".
-# The instance runners are Kubernetes pods (linux/arm64, tags docker + common-k8), so the jobs do not use
-# Docker-in-Docker: each job runs directly in a prebuilt builder image from this project's registry, and the
-# install tests run in clean ubuntu:24.04 / rockylinux:9 images.
-#
-# Builder images ($CI_REGISTRY_IMAGE/builder-<distro>:$BUILDER_TAG) are made from packaging/linux/Dockerfile.*.
-# The "images" jobs rebuild them with Kaniko whenever a Dockerfile changes (or when started by hand). To change
-# the toolchain without touching the images in use, bump BUILDER_TAG in the same commit.
+# The instance runners are Kubernetes pods (linux/arm64, tags docker + common-k8) that run jobs as a non-root
+# user, so the pipeline neither builds images nor installs packages: every job runs in a prebuilt image from this
+# project's registry ($CI_REGISTRY_IMAGE/<name>:$BUILDER_TAG):
+#   builder-ubuntu24 / builder-rocky9  compile, unit-test and package (packaging/linux/Dockerfile.ubuntu24/.rocky9)
+#   test-ubuntu24 / test-rocky9        clean distro + runtime deps + Xvfb for the package smoke test (Dockerfile.test-*)
+# The images are built and pushed from a machine with Docker by packaging/linux/push-ci-images.sh. Run it after
+# changing a Dockerfile in packaging/linux or the package's dependencies, and bump BUILDER_TAG when pipelines on
+# other branches must keep the current images.
 #
 # macOS and Windows: there are no macOS or Windows runners on this instance yet. The jobs are defined below and
 # switch on once a runner exists: register it with the tag "macos" / "windows", then set the CI/CD variable
@@ -20,44 +21,19 @@ workflow:
     - if: $CI_COMMIT_TAG =~ /^v\d+/
     - if: $CI_PIPELINE_SOURCE == "web"
 
-stages: [images, build, test]
+stages: [build, test]
 
 variables:
   BUILDER_TAG: "1"
   UBUNTU_BUILDER: $CI_REGISTRY_IMAGE/builder-ubuntu24:$BUILDER_TAG
   ROCKY_BUILDER: $CI_REGISTRY_IMAGE/builder-rocky9:$BUILDER_TAG
+  UBUNTU_TEST: $CI_REGISTRY_IMAGE/test-ubuntu24:$BUILDER_TAG
+  ROCKY_TEST: $CI_REGISTRY_IMAGE/test-rocky9:$BUILDER_TAG
   GIT_DEPTH: "20"
 
 default:
   tags: [docker, common-k8, c16m32]
   interruptible: true
-
-# ---------------------------------------------------------------- builder images (Kaniko, no Docker daemon)
-.image:
-  stage: images
-  image:
-    name: gcr.io/kaniko-project/executor:v1.23.2-debug
-    entrypoint: [""]
-  timeout: 60m
-  script:
-    - mkdir -p /kaniko/.docker
-    - >-
-      printf '{"auths":{"%s":{"auth":"%s"}}}' "$CI_REGISTRY"
-      "$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')" > /kaniko/.docker/config.json
-    - >-
-      /kaniko/executor --context "$CI_PROJECT_DIR/packaging/linux" --dockerfile "$CI_PROJECT_DIR/packaging/linux/Dockerfile.$DISTRO"
-      --destination "$CI_REGISTRY_IMAGE/builder-$DISTRO:$BUILDER_TAG" --cache=true --cache-repo "$CI_REGISTRY_IMAGE/kaniko-cache"
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "web" && $REBUILD_IMAGES == "1"
-    - changes: ["packaging/linux/Dockerfile.$DISTRO"]
-
-image:ubuntu24:
-  extends: .image
-  variables: { DISTRO: ubuntu24 }
-
-image:rocky9:
-  extends: .image
-  variables: { DISTRO: rocky9 }
 
 # ---------------------------------------------------------------- Linux build + unit tests + package
 # inside-build.sh is the same script the local Docker flow (build-deb.sh / build-rpm.sh) runs.
@@ -78,26 +54,24 @@ image:rocky9:
 deb:ubuntu24:
   extends: .linux-build
   image: $UBUNTU_BUILDER
-  needs: [{ job: "image:ubuntu24", optional: true }]
   script: [bash packaging/linux/inside-build.sh deb]
 
 rpm:rocky9:
   extends: .linux-build
   image: $ROCKY_BUILDER
-  needs: [{ job: "image:rocky9", optional: true }]
   script: [bash packaging/linux/inside-build.sh rpm]
 
-# ---------------------------------------------------------------- install the package in a clean distro and smoke test it
+# ---------------------------------------------------------------- package smoke test (non-root: dependency resolution + unpacked install)
 install:ubuntu24:
   stage: test
-  image: ubuntu:24.04
+  image: $UBUNTU_TEST
   needs: ["deb:ubuntu24"]
   timeout: 30m
   script: [bash packaging/linux/inside-test-install.sh deb "$CI_PROJECT_DIR/out"]
 
 install:rocky9:
   stage: test
-  image: rockylinux:9
+  image: $ROCKY_TEST
   needs: ["rpm:rocky9"]
   timeout: 30m
   script: [bash packaging/linux/inside-test-install.sh rpm "$CI_PROJECT_DIR/out"]

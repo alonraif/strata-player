@@ -1,7 +1,7 @@
-# Builder image for the LiveU Player Rocky Linux 9 .rpm (arch-agnostic: x86_64 or aarch64).
+# Builder image for the Strata Player Rocky Linux 9 .rpm (arch-agnostic: x86_64 or aarch64).
 # Qt6 comes from AppStream/EPEL. FFmpeg is NOT in the Rocky repos, so it is built here from a release
 # tarball (GPL, shared, libsrt + librist + libvpx/dav1d when available) into /opt/ffmpeg; the RPM bundles those
-# .so files into /opt/liveu-player/lib (RPATH $ORIGIN/../lib).
+# .so files into /opt/strata-player/lib (RPATH $ORIGIN/../lib).
 FROM rockylinux:9
 ARG FFMPEG_VERSION=7.1.1
 ARG LIBRIST_VERSION=0.2.10

@@ -181,7 +181,7 @@ QString ReportView::buildText(int maxEventRows) const {
     QString out;
     const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
     const QString ffmpeg = QString::fromStdString(lp::ffmpegVersionInfo()).section('\n', 0, 0);
-    out += QString("LiveU Player report\n===================\nGenerated: %1\nApplication: LiveU Player %2\nFFmpeg: %3\nSource: %4\n\n")
+    out += QString("Strata Player report\n===================\nGenerated: %1\nApplication: Strata Player %2\nFFmpeg: %3\nSource: %4\n\n")
                .arg(now, QApplication::applicationVersion(), ffmpeg, snap.source);
     out += "== Media info ==\n" + QString::fromStdString(info.toText()) + "\n";
     out += "== Player statistics ==\n";
@@ -230,7 +230,7 @@ nlohmann::json ReportView::buildJson() const {
     const lp::PlayerStats& st = snap.stats;
     nlohmann::json j;
     j["generated"] = QDateTime::currentDateTime().toString(Qt::ISODate).toStdString();
-    j["application"] = "LiveU Player " + QApplication::applicationVersion().toStdString();
+    j["application"] = "Strata Player " + QApplication::applicationVersion().toStdString();
     j["ffmpeg"] = lp::ffmpegVersionInfo();
     j["source"] = snap.source.toStdString();
     j["media_info"] = snap.info.toJson();
@@ -255,7 +255,7 @@ void ReportView::renderViews() {
     m_sections.clear();
     {
         Section s; s.title = tr("Report");
-        s.kv << qMakePair(tr("Generated"), now) << qMakePair(tr("Application"), QString("LiveU Player %1").arg(QApplication::applicationVersion()))
+        s.kv << qMakePair(tr("Generated"), now) << qMakePair(tr("Application"), QString("Strata Player %1").arg(QApplication::applicationVersion()))
              << qMakePair(tr("FFmpeg"), ffmpeg) << qMakePair(tr("Source"), snap.source);
         m_sections << s;
     }
@@ -338,7 +338,7 @@ QString ReportView::buildHtml() const {
     const auto& t = Theme::tok();
     const QString ui = Theme::uiFamily(), mono = Theme::monoFamily();
     QString h;
-    h += QString("<h1 style=\"font-size:16px\">%1</h1>").arg(tr("LiveU Player report").toHtmlEscaped());
+    h += QString("<h1 style=\"font-size:16px\">%1</h1>").arg(tr("Strata Player report").toHtmlEscaped());
     for (const Section& s : m_sections) {
         if (s.title == tr("Report")) continue;  // folded into the subtitle below
         h += QString("<h2 style=\"font-size:13px\">%1</h2>").arg(s.title.toHtmlEscaped());
@@ -395,7 +395,7 @@ QString ReportView::buildMarkdown() const {
     auto esc = [](QString s) { return s.replace('|', "\\|").replace('\n', ' '); };
     QString md;
     for (const Section& s : m_sections) {
-        md += (s.title == tr("Report") ? "# LiveU Player report\n\n" : QString("## %1\n\n").arg(s.title));
+        md += (s.title == tr("Report") ? "# Strata Player report\n\n" : QString("## %1\n\n").arg(s.title));
         if (!s.kv.isEmpty()) {
             md += "| Property | Value |\n|---|---|\n";
             for (const auto& [k, v] : s.kv) md += QString("| %1 | %2 |\n").arg(esc(k), esc(v));
@@ -423,7 +423,7 @@ void ReportView::copyText() { QApplication::clipboard()->setText(buildText(-1));
 
 void ReportView::saveAs(const QString& ext) {
     const QString filter = ext == "txt" ? tr("Text (*.txt)") : ext == "json" ? tr("JSON (*.json)") : tr("Markdown (*.md)");
-    QString f = QFileDialog::getSaveFileName(this, tr("Save report"), "liveu-report." + ext, filter);
+    QString f = QFileDialog::getSaveFileName(this, tr("Save report"), "strata-report." + ext, filter);
     if (f.isEmpty()) return;
     QFile file(f);
     const auto mode = ext == "json" ? QIODevice::WriteOnly : (QIODevice::WriteOnly | QIODevice::Text);

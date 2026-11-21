@@ -1,11 +1,11 @@
-# LiveU Player — "Swiss Army Knife" video player & analyzer
+# Strata Player — "Swiss Army Knife" video player & analyzer
 
 ## Context
 TSE work needs one tool that can open any file or live feed (SRT/UDP/RTP TS, RTMP, HLS, RTSP, NDI), show what's inside (wrapper + essence), expose ancillary data (SCTE-35, timecode, captions, HDR), visualize video/audio quality, and dump the incoming stream byte-for-byte for troubleshooting. Today this takes VLC + MediaInfo + ffprobe + TSDuck + scopes. Goal: a single native app for macOS (.dmg), Linux (Ubuntu .deb, Rocky .rpm) and Windows 10/11 x64 (setup wizard installer). Internal LiveU use only → GPL FFmpeg build is acceptable.
 
 Decisions made: **C++17/20 + Qt 6**, recording = **raw stream dump as-is**, inputs = **files, SRT/UDP/RTP TS, RTMP/HLS/RTSP, NDI**.
 
-Project folder `/Users/alonrliveu.tv/Dev/liveu-player` is empty (greenfield). Host has Homebrew + ffmpeg-full (arm64).
+Project folder `/Users/alonrliveu.tv/Dev/strata-player` is empty (greenfield). Host has Homebrew + ffmpeg-full (arm64).
 
 ## Architecture
 ```
@@ -30,7 +30,7 @@ Key choice: **own demux/decode pipeline on FFmpeg libs** (not libmpv). libmpv hi
 
 ## Repo layout (proposed)
 ```
-liveu-player/
+strata-player/
   CMakeLists.txt, CMakePresets.json, vcpkg.json (or conan)
   src/core/        MediaSource (abstract), FFmpegSource, NdiSource, PacketBus, Clock, Decoder
   src/record/      RawRecorder (TS byte dump; for RTMP/HLS/NDI: remux-copy fallback, since no raw TS exists)
@@ -76,9 +76,9 @@ Qt 6.8 LTS (Widgets, Rhi, Multimedia), FFmpeg 7.x built GPL with libsrt, librist
 
 ## Packaging
 - macOS: universal or arm64 build → `macdeployqt` → bundle FFmpeg dylibs → codesign + notarize (needs LiveU Apple Developer ID) → `create-dmg`.
-- Ubuntu: CPack DEB, Qt + FFmpeg bundled under `/opt/liveu-player` (avoids distro Qt/FFmpeg version mismatch).
+- Ubuntu: CPack DEB, Qt + FFmpeg bundled under `/opt/strata-player` (avoids distro Qt/FFmpeg version mismatch).
 - Rocky 9: CPack RPM, same bundling approach; built in Rocky container in CI.
-- Windows 10/11 x64: MSVC 2022 build, FFmpeg + deps via vcpkg (or prebuilt GPL shared FFmpeg), `windeployqt` → **Inno Setup wizard installer** (`LiveUPlayer-Setup-x.y.z.exe`): welcome → license → install folder → components (NDI support, desktop shortcut, file associations for .ts/.mxf/.mp4/.mov/.mkv, `srt://` URL handler) → install → launch. Bundles the VC++ runtime, registers an uninstaller in Add/Remove Programs, and supports per-user (no admin) or all-users installs. Signed with `signtool` (needs a LiveU code-signing cert, otherwise SmartScreen warns). Rendering uses the QRhi D3D11 backend, and hardware decode uses D3D11VA, with NVDEC/QSV where available.
+- Windows 10/11 x64: MSVC 2022 build, FFmpeg + deps via vcpkg (or prebuilt GPL shared FFmpeg), `windeployqt` → **Inno Setup wizard installer** (`StrataPlayer-Setup-x.y.z.exe`): welcome → license → install folder → components (NDI support, desktop shortcut, file associations for .ts/.mxf/.mp4/.mov/.mkv, `srt://` URL handler) → install → launch. Bundles the VC++ runtime, registers an uninstaller in Add/Remove Programs, and supports per-user (no admin) or all-users installs. Signed with `signtool` (needs a LiveU code-signing cert, otherwise SmartScreen warns). Rendering uses the QRhi D3D11 backend, and hardware decode uses D3D11VA, with NVDEC/QSV where available.
 - Platform code kept behind small interfaces (hwaccel selection, file paths, network interface listing for multicast) so Windows doesn't fork the codebase.
 
 ## Verification

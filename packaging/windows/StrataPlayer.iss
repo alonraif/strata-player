@@ -1,4 +1,4 @@
-; Inno Setup 6 script for LiveU Player. Build: ISCC /DAppVersion=0.1.0 /DStageDir=... /DRedistDir=... LiveUPlayer.iss
+; Inno Setup 6 script for Strata Player. Build: ISCC /DAppVersion=0.1.0 /DStageDir=... /DRedistDir=... StrataPlayer.iss
 ; (normally driven by packaging\windows\build.ps1)
 
 #ifndef AppVersion
@@ -14,13 +14,13 @@
   #define OutDir "..\..\out"
 #endif
 #ifndef IconFile
-  #define IconFile "..\icons\LiveUPlayer.ico"
+  #define IconFile "..\icons\StrataPlayer.ico"
 #endif
 
-#define AppName "LiveU Player"
-#define AppExe  "LiveU Player.exe"
-#define CliExe  "liveu-cli.exe"
-#define ProgId  "LiveUPlayer.Media"
+#define AppName "Strata Player"
+#define AppExe  "Strata Player.exe"
+#define CliExe  "strata-cli.exe"
+#define ProgId  "StrataPlayer.Media"
 
 [Setup]
 AppId={{6D2F1B7C-4A3E-4C58-9B1E-5F0A7D2C8E41}
@@ -31,13 +31,13 @@ AppPublisher=LiveU
 AppPublisherURL=https://www.liveu.tv
 AppSupportURL=https://www.liveu.tv
 VersionInfoVersion={#AppVersion}
-DefaultDirName={autopf}\LiveU Player
-DefaultGroupName=LiveU Player
+DefaultDirName={autopf}\Strata Player
+DefaultGroupName=Strata Player
 UninstallDisplayIcon={app}\{#AppExe}
 SetupIconFile={#IconFile}
 LicenseFile={#StageDir}\LICENSE-THIRD-PARTY.txt
 OutputDir={#OutDir}
-OutputBaseFilename=LiveUPlayer-Setup-{#AppVersion}
+OutputBaseFilename=StrataPlayer-Setup-{#AppVersion}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -64,17 +64,17 @@ Name: "compact"; Description: "Player only"
 Name: "custom"; Description: "Custom installation"; Flags: iscustom
 
 [Components]
-Name: "main"; Description: "LiveU Player (GUI, Qt and FFmpeg libraries)"; Types: full compact custom; Flags: fixed
-Name: "cli";  Description: "liveu-cli command-line tool (probe, record, dump-events)"; Types: full
+Name: "main"; Description: "Strata Player (GUI, Qt and FFmpeg libraries)"; Types: full compact custom; Flags: fixed
+Name: "cli";  Description: "strata-cli command-line tool (probe, record, dump-events)"; Types: full
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
-Name: "assoc_ts";    Description: "MPEG-TS (.ts)";   GroupDescription: "Open these file types with LiveU Player:"; Flags: unchecked
-Name: "assoc_m2ts";  Description: "BDAV TS (.m2ts)"; GroupDescription: "Open these file types with LiveU Player:"; Flags: unchecked
-Name: "assoc_mxf";   Description: "MXF (.mxf)";       GroupDescription: "Open these file types with LiveU Player:"; Flags: unchecked
-Name: "assoc_mp4";   Description: "MP4 (.mp4)";       GroupDescription: "Open these file types with LiveU Player:"; Flags: unchecked
-Name: "assoc_mov";   Description: "QuickTime (.mov)"; GroupDescription: "Open these file types with LiveU Player:"; Flags: unchecked
-Name: "assoc_mkv";   Description: "Matroska (.mkv)";  GroupDescription: "Open these file types with LiveU Player:"; Flags: unchecked
+Name: "assoc_ts";    Description: "MPEG-TS (.ts)";   GroupDescription: "Open these file types with Strata Player:"; Flags: unchecked
+Name: "assoc_m2ts";  Description: "BDAV TS (.m2ts)"; GroupDescription: "Open these file types with Strata Player:"; Flags: unchecked
+Name: "assoc_mxf";   Description: "MXF (.mxf)";       GroupDescription: "Open these file types with Strata Player:"; Flags: unchecked
+Name: "assoc_mp4";   Description: "MP4 (.mp4)";       GroupDescription: "Open these file types with Strata Player:"; Flags: unchecked
+Name: "assoc_mov";   Description: "QuickTime (.mov)"; GroupDescription: "Open these file types with Strata Player:"; Flags: unchecked
+Name: "assoc_mkv";   Description: "Matroska (.mkv)";  GroupDescription: "Open these file types with Strata Player:"; Flags: unchecked
 Name: "url_srt";     Description: "srt:// links";     GroupDescription: "Handle these stream URLs:"; Flags: unchecked
 Name: "url_udp";     Description: "udp:// links";     GroupDescription: "Handle these stream URLs:"; Flags: unchecked
 
@@ -85,13 +85,20 @@ Source: "{#StageDir}\{#CliExe}"; DestDir: "{app}"; Components: cli; Flags: ignor
 ; VC++ 2015-2022 x64 runtime, installed only when missing (needs elevation, UAC prompts in per-user mode)
 Source: "{#RedistDir}\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: VCRedistNeeded
 
+[InstallDelete]
+; Pre-rename (LiveU Player) leftovers when upgrading in place (same AppId)
+Type: files; Name: "{app}\LiveU Player.exe"
+Type: files; Name: "{app}\liveu-cli.exe"
+Type: files; Name: "{autoprograms}\LiveU Player.lnk"
+Type: files; Name: "{autodesktop}\LiveU Player.lnk"
+
 [Icons]
-Name: "{autoprograms}\LiveU Player"; Filename: "{app}\{#AppExe}"
-Name: "{autodesktop}\LiveU Player"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+Name: "{autoprograms}\Strata Player"; Filename: "{app}\{#AppExe}"
+Name: "{autodesktop}\Strata Player"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Registry]
 ; ProgID
-Root: HKA; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueName: ""; ValueData: "LiveU Player media"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueName: ""; ValueData: "Strata Player media"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe},0"
 Root: HKA; Subkey: "Software\Classes\{#ProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""
 ; Application registration (shows up in "Open with")

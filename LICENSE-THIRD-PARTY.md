@@ -1,14 +1,14 @@
-# LiveU Player - third-party software notices
+# Strata Player - third-party software notices
 
-LiveU Player is an internal LiveU tool. It is distributed together with the
+Strata Player is an internal LiveU tool. It is distributed together with the
 open-source components listed below. Each component remains under its own
 license; nothing here grants rights beyond those licenses.
 
-IMPORTANT - GPL NOTICE: the FFmpeg libraries shipped with LiveU Player are
+IMPORTANT - GPL NOTICE: the FFmpeg libraries shipped with Strata Player are
 built with `--enable-gpl` (and `--enable-version3`). The combined work is
-therefore subject to the terms of the GNU General Public License. LiveU
+therefore subject to the terms of the GNU General Public License. Strata
 Player is for internal use; if it is ever distributed outside LiveU the
-complete corresponding source code of LiveU Player and of the bundled FFmpeg
+complete corresponding source code of Strata Player and of the bundled FFmpeg
 build must be offered under the GPL.
 
 | Component | Version | License | Source |

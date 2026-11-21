@@ -5,3 +5,5 @@ tests/media/generated/
 *.user
 .vscode/
 .idea/
+_build/
+_work/

@@ -5,7 +5,7 @@
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 ensure_docker
-IMAGE=liveu-player-builder-rocky9
+IMAGE=strata-player-builder-rocky9
 PLAT=${PLATFORM:+--platform $PLATFORM}
 VOL=$IMAGE-build${PLATFORM:+-${PLATFORM//\//-}}
 [ -n "${CLEAN:-}" ] && docker volume rm -f "$VOL" >/dev/null

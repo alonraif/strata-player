@@ -28,6 +28,7 @@ public:
 #include "MultiviewWindow.h"
 #include "theme/Theme.h"
 #include <QIcon>
+#include <QSettings>
 
 int main(int argc, char** argv) {
     QSurfaceFormat fmt = QSurfaceFormat::defaultFormat();
@@ -36,17 +37,30 @@ int main(int argc, char** argv) {
 
     QCoreApplication::setOrganizationName("LiveU");
     QCoreApplication::setOrganizationDomain("liveu.tv");
-    QCoreApplication::setApplicationName("LiveU Player");
+    QCoreApplication::setApplicationName("Strata Player");
     QCoreApplication::setApplicationVersion("0.1.0");
+    {   // One-time copy of settings saved under the pre-rename name ("LiveU Player"), so the rename keeps them.
+        QSettings now;
+        if (!now.value("meta/migratedFromLiveUPlayer").toBool()) {
+#ifdef Q_OS_DARWIN   // macOS keys native settings by the organization domain (tv.liveu.<app>), like QSettings()
+            QSettings old(QCoreApplication::organizationDomain(), QStringLiteral("LiveU Player"));
+#else
+            QSettings old(QCoreApplication::organizationName(), QStringLiteral("LiveU Player"));
+#endif
+            for (const QString& k : old.allKeys())
+                if (!now.contains(k)) now.setValue(k, old.value(k));
+            now.setValue("meta/migratedFromLiveUPlayer", true);
+        }
+    }
     QApplication app(argc, argv);
     // Fusion (+ click-to-jump sliders) is the base; Theme supplies the palette, fonts and app-wide QSS.
     app.setStyle(new AppStyle(QStyleFactory::create("Fusion")));
-    app.setWindowIcon(QIcon(QStringLiteral(":/app/liveu-player.png")));
+    app.setWindowIcon(QIcon(QStringLiteral(":/app/strata-player.png")));
     Theme::registerFonts();
     app.setFont(Theme::font(Theme::FontRole::Body));
 
     QCommandLineParser cli;
-    cli.setApplicationDescription("LiveU Player - video player and analyzer");
+    cli.setApplicationDescription("Strata Player - video player and analyzer");
     cli.addHelpOption();
     cli.addVersionOption();
     QCommandLineOption shot("screenshot", "Save a PNG of the main window after --quit-after seconds, then quit.", "file");

@@ -145,7 +145,7 @@ QString trDetail(const lp::Tr101290Counters& c, bool p1) {
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
-    setWindowTitle(QStringLiteral("LiveU Player"));
+    setWindowTitle(QStringLiteral("Strata Player"));
     setAcceptDrops(true);
     resize(WindowFit::defaultSize(screen(), QSize(1500, 920)));
 #ifdef Q_OS_MACOS
@@ -748,7 +748,7 @@ void MainWindow::buildMenus() {
     addAction(m_actPalette);   // also works in fullscreen (menu bar hidden)
     mh->addSeparator();
     mh->addAction(Icons::get(QStringLiteral("keyboard")), tr("Keyboard shortcuts"), QKeySequence(Qt::Key_F1), this, &MainWindow::showShortcuts);
-    mh->addAction(Icons::get(QStringLiteral("info")), tr("About LiveU Player"), this, &MainWindow::showAbout)->setMenuRole(QAction::AboutRole);
+    mh->addAction(Icons::get(QStringLiteral("info")), tr("About Strata Player"), this, &MainWindow::showAbout)->setMenuRole(QAction::AboutRole);
 }
 
 void MainWindow::buildWorkspaces() {
@@ -1004,7 +1004,7 @@ void MainWindow::openSource(const QString& urlIn, const lp::OpenOptions* optsIn)
     m_video->setFormatText({});
     addHistory(url);
     m_pill->setSource(url);
-    setWindowTitle(QStringLiteral("%1 — LiveU Player").arg(SourcePill::shortName(url)));
+    setWindowTitle(QStringLiteral("%1 — Strata Player").arg(SourcePill::shortName(url)));
     m_hud->setDuration(NAN);
     m_hud->setLive(false);
     m_hud->setOpen(true);
@@ -1362,7 +1362,7 @@ void MainWindow::refreshReport() {
 
 void MainWindow::exportReport() {
     refreshReport();
-    QString f = QFileDialog::getSaveFileName(this, tr("Export report"), "liveu-report.txt", tr("Text (*.txt)"));
+    QString f = QFileDialog::getSaveFileName(this, tr("Export report"), "strata-report.txt", tr("Text (*.txt)"));
     if (f.isEmpty()) return;
     QFile file(f);
     if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
@@ -1576,7 +1576,7 @@ void MainWindow::chooseSnapshotDir() {
 void MainWindow::saveSession() {
     QSettings st;
     const QString start = QDir(st.value("lastDir", QDir::homePath()).toString()).filePath("session.lpsession");
-    QString f = QFileDialog::getSaveFileName(this, tr("Save session"), start, tr("LiveU Player session (*.lpsession)"));
+    QString f = QFileDialog::getSaveFileName(this, tr("Save session"), start, tr("Strata Player session (*.lpsession)"));
     if (f.isEmpty()) return;
     if (!f.endsWith(".lpsession", Qt::CaseInsensitive)) f += ".lpsession";
     QString err;
@@ -1610,7 +1610,7 @@ bool MainWindow::loadSessionFrom(const QString& f, QString* err) {
 void MainWindow::openSession() {
     QSettings st;
     const QString f = QFileDialog::getOpenFileName(this, tr("Open session"), st.value("lastDir").toString(),
-                                                   tr("LiveU Player session (*.lpsession);;All files (*)"));
+                                                   tr("Strata Player session (*.lpsession);;All files (*)"));
     if (f.isEmpty()) return;
     QString err;
     if (!loadSessionFrom(f, &err)) {

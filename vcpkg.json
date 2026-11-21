@@ -1,8 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
-  "name": "liveu-player",
+  "name": "strata-player",
   "version": "0.1.0",
-  "description": "LiveU Player - video player and stream analyzer",
+  "description": "Strata Player - video player and stream analyzer",
   "homepage": "https://www.liveu.tv",
   "dependencies": [
     { "name": "pkgconf", "host": true },

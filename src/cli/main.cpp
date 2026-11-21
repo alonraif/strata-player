@@ -1,4 +1,4 @@
-// liveu-cli: headless probe / record / dump-events front end for lp::Player (no Qt).
+// strata-cli: headless probe / record / dump-events front end for lp::Player (no Qt).
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -28,10 +28,10 @@ void onSignal(int) { g_stop = true; }
 
 void usage() {
     std::cerr << "usage:\n"
-                 "  liveu-cli --version\n"
-                 "  liveu-cli --probe <url> [--json] [--timeout <sec>]\n"
-                 "  liveu-cli --record <url> --out <dir> --duration <sec> [--split-bytes N] [--no-preroll] [--file name]\n"
-                 "  liveu-cli --dump-events <url> [--duration <sec>] [--fast] [--no-video] [--no-audio]\n"
+                 "  strata-cli --version\n"
+                 "  strata-cli --probe <url> [--json] [--timeout <sec>]\n"
+                 "  strata-cli --record <url> --out <dir> --duration <sec> [--split-bytes N] [--no-preroll] [--file name]\n"
+                 "  strata-cli --dump-events <url> [--duration <sec>] [--fast] [--no-video] [--no-audio]\n"
                  "common: [--no-hwaccel] [--timeout <sec>] [--preroll <sec>] [--opt key=value]... [--verbose]\n";
 }
 
@@ -285,7 +285,7 @@ int main(int argc, char** argv) {
     }
     av_log_set_level(a.verbose ? AV_LOG_INFO : AV_LOG_FATAL);
     if (a.mode == "version") {
-        std::cout << "liveu-cli " << LP_VERSION_STRING << "\n" << lp::ffmpegVersionInfo() << "\n";
+        std::cout << "strata-cli " << LP_VERSION_STRING << "\n" << lp::ffmpegVersionInfo() << "\n";
         return 0;
     }
     if (a.mode == "probe") return cmdProbe(a);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build "LiveU Player.app" and package it as out/LiveU-Player-<ver>-<arch>.dmg
+# Build "Strata Player.app" and package it as out/Strata-Player-<ver>-<arch>.dmg
 #
 # Env (all optional):
 #   BUILD_DIR       default build-macos          SKIP_TESTS=1   skip ctest
@@ -13,12 +13,12 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 cd "$REPO"
-VERSION=$(sed -n 's/^project(LiveUPlayer VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+VERSION=$(sed -n 's/^project(StrataPlayer VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
 ARCH=$(uname -m); [ "$ARCH" = arm64 ] || ARCH=x86_64
 BUILD_DIR=${BUILD_DIR:-build-macos}
 FFMPEG_PREFIX=${FFMPEG_PREFIX:-/opt/homebrew/opt/ffmpeg-full}
-OUT="$REPO/out"; STAGE="$OUT/dmg-stage"; APPNAME="LiveU Player.app"
-DMG="$OUT/LiveU-Player-$VERSION-$ARCH.dmg"
+OUT="$REPO/out"; STAGE="$OUT/dmg-stage"; APPNAME="Strata Player.app"
+DMG="$OUT/Strata-Player-$VERSION-$ARCH.dmg"
 export PATH="/opt/homebrew/bin:/opt/homebrew/opt/qt/bin:$PATH"
 export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
 mkdir -p "$OUT"
@@ -33,19 +33,19 @@ if [ -z "${SKIP_TESTS:-}" ]; then
 fi
 
 APP_SRC=$(find "$BUILD_DIR" -name "$APPNAME" -maxdepth 4 -type d | head -1)
-CLI_SRC=$(find "$BUILD_DIR" -name liveu-cli -type f -perm -u+x -not -path '*.dSYM*' | head -1)
+CLI_SRC=$(find "$BUILD_DIR" -name strata-cli -type f -perm -u+x -not -path '*.dSYM*' | head -1)
 [ -d "$APP_SRC" ] || { echo "app bundle not found in $BUILD_DIR" >&2; exit 1; }
-[ -f "$CLI_SRC" ] || { echo "liveu-cli not found in $BUILD_DIR" >&2; exit 1; }
+[ -f "$CLI_SRC" ] || { echo "strata-cli not found in $BUILD_DIR" >&2; exit 1; }
 
 echo "== stage bundle"
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 ditto "$APP_SRC" "$STAGE/$APPNAME"
 APP="$STAGE/$APPNAME"
-cp "$CLI_SRC" "$APP/Contents/MacOS/liveu-cli"
+cp "$CLI_SRC" "$APP/Contents/MacOS/strata-cli"
 mkdir -p "$APP/Contents/Resources"
-cp "$HERE/../icons/LiveUPlayer.icns" "$APP/Contents/Resources/LiveUPlayer.icns"
+cp "$HERE/../icons/StrataPlayer.icns" "$APP/Contents/Resources/StrataPlayer.icns"
 cp "$REPO/LICENSE-THIRD-PARTY.md" "$APP/Contents/Resources/"
-strip -x "$APP/Contents/MacOS/liveu-cli" "$APP/Contents/MacOS/LiveU Player" 2>/dev/null || true
+strip -x "$APP/Contents/MacOS/strata-cli" "$APP/Contents/MacOS/Strata Player" 2>/dev/null || true
 
 echo "== macdeployqt"
 # Homebrew splits Qt into one keg per module; macdeployqt needs every keg's lib dir to resolve @rpath references
@@ -84,7 +84,7 @@ echo "== create-dmg"
 rm -f "$DMG"
 DMGSRC="$OUT/dmg-src"; rm -rf "$DMGSRC"; mkdir -p "$DMGSRC"
 ditto "$APP" "$DMGSRC/$APPNAME"
-mk() { create-dmg --volname "LiveU Player $VERSION" --window-pos 200 120 --window-size 620 400 --icon-size 110 \
+mk() { create-dmg --volname "Strata Player $VERSION" --window-pos 200 120 --window-size 620 400 --icon-size 110 \
         --icon "$APPNAME" 160 190 --hide-extension "$APPNAME" --app-drop-link 460 190 "$@" "$DMG" "$DMGSRC"; }
 # The Finder-scripted layout needs a GUI session; CI/headless runs skip it (plain DMG with Applications link).
 if [ -n "${CI:-}" ] || ! mk; then

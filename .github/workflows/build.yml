@@ -48,7 +48,7 @@ jobs:
         run: packaging/macos/build-dmg.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: liveu-player-macos-arm64
+          name: strata-player-macos-arm64
           path: out/*.dmg
           if-no-files-found: error
 
@@ -63,7 +63,7 @@ jobs:
         run: packaging/linux/test-install.sh deb
       - uses: actions/upload-artifact@v4
         with:
-          name: liveu-player-ubuntu24-deb
+          name: strata-player-ubuntu24-deb
           path: out/*.deb
           if-no-files-found: error
 
@@ -78,7 +78,7 @@ jobs:
         with:
           context: packaging/linux
           file: packaging/linux/Dockerfile.rocky9
-          tags: liveu-player-builder-rocky9
+          tags: strata-player-builder-rocky9
           load: true
           cache-from: type=gha,scope=rocky9
           cache-to: type=gha,scope=rocky9,mode=max
@@ -88,7 +88,7 @@ jobs:
         run: packaging/linux/test-install.sh rpm
       - uses: actions/upload-artifact@v4
         with:
-          name: liveu-player-rocky9-rpm
+          name: strata-player-rocky9-rpm
           path: out/*.rpm
           if-no-files-found: error
 
@@ -125,8 +125,8 @@ jobs:
         run: packaging/windows/build.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: liveu-player-windows-x64
-          path: out/LiveUPlayer-Setup-*.exe
+          name: strata-player-windows-x64
+          path: out/StrataPlayer-Setup-*.exe
           if-no-files-found: error
 
   release:

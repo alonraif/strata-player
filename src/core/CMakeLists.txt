@@ -15,6 +15,6 @@ target_link_libraries(lpcore PUBLIC ${CMAKE_DL_LIBS})
 
 # Headless command line tool (probe / record / dump-events) - also used by integration tests.
 if(EXISTS ${CMAKE_SOURCE_DIR}/src/cli/main.cpp)
-  add_executable(liveu-cli ${CMAKE_SOURCE_DIR}/src/cli/main.cpp)
-  target_link_libraries(liveu-cli PRIVATE lpcore)
+  add_executable(strata-cli ${CMAKE_SOURCE_DIR}/src/cli/main.cpp)
+  target_link_libraries(strata-cli PRIVATE lpcore)
 endif()

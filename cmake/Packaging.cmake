@@ -1,4 +1,4 @@
-# Install rules + CPack configuration for LiveU Player.
+# Install rules + CPack configuration for Strata Player.
 # Included (OPTIONAL) at the end of the root CMakeLists.txt, after all targets exist.
 #
 # Options / cache variables:
@@ -7,12 +7,12 @@
 #   LP_DEB_DEPENDS_EXTRA  extra comma-separated Depends for the DEB
 #   LP_PACKAGE_VENDOR     vendor string
 #
-# Linux layout (DEB/RPM):  /opt/liveu-player/{bin,lib,share}
-#                          /usr/bin/liveu-player, /usr/bin/liveu-cli  (symlinks)
-#                          /usr/share/applications/liveu-player.desktop
-#                          /usr/share/icons/hicolor/512x512/apps/liveu-player.png
+# Linux layout (DEB/RPM):  /opt/strata-player/{bin,lib,share}
+#                          /usr/bin/strata-player, /usr/bin/strata-cli  (symlinks)
+#                          /usr/share/applications/strata-player.desktop
+#                          /usr/share/icons/hicolor/512x512/apps/strata-player.png
 # macOS: install() places the .app in the prefix root; packaging/macos/build-dmg.sh does the real bundling.
-# Windows: flat install dir (liveu-player.exe + liveu-cli.exe); windeployqt/DLL copy done by packaging/windows/build.ps1.
+# Windows: flat install dir (strata-player.exe + strata-cli.exe); windeployqt/DLL copy done by packaging/windows/build.ps1.
 
 set(LP_PACKAGE_VENDOR "LiveU" CACHE STRING "Package vendor")
 set(LP_BUNDLE_FFMPEG_DIR "" CACHE PATH "Custom FFmpeg prefix whose shared libs are bundled (Linux)")
@@ -23,30 +23,32 @@ get_filename_component(_pk_dir "${_pk_dir}" ABSOLUTE)
 
 # ---------------------------------------------------------------- targets
 set(_lp_runtime_targets "")
-foreach(_t liveu-player liveu-cli)
+foreach(_t strata-player strata-cli)
   if(TARGET ${_t})
     list(APPEND _lp_runtime_targets ${_t})
   endif()
 endforeach()
 
-if(APPLE AND TARGET liveu-player)
-  set_target_properties(liveu-player PROPERTIES
+if(APPLE AND TARGET strata-player)
+  set_target_properties(strata-player PROPERTIES
     MACOSX_BUNDLE_INFO_PLIST ${_pk_dir}/macos/Info.plist.in)
 endif()
 
 if(UNIX AND NOT APPLE)
-  set(LP_LINUX_PREFIX "/opt/liveu-player")
+  set(LP_LINUX_PREFIX "/opt/strata-player")
   foreach(_t ${_lp_runtime_targets})
     set_target_properties(${_t} PROPERTIES INSTALL_RPATH "\$ORIGIN/../lib" BUILD_WITH_INSTALL_RPATH OFF)
   endforeach()
   install(TARGETS ${_lp_runtime_targets} RUNTIME DESTINATION bin)
-  install(FILES ${CMAKE_CURRENT_LIST_DIR}/../LICENSE-THIRD-PARTY.md DESTINATION share/doc/liveu-player)
+  install(FILES ${CMAKE_CURRENT_LIST_DIR}/../LICENSE-THIRD-PARTY.md DESTINATION share/doc/strata-player)
 
   # Desktop integration + /usr/bin entry points (absolute paths, DESTDIR-aware)
-  if(TARGET liveu-player)
-    install(FILES ${_pk_dir}/linux/liveu-player.desktop DESTINATION /usr/share/applications)
-    install(FILES ${_pk_dir}/icons/liveu-player.png
-            DESTINATION /usr/share/icons/hicolor/512x512/apps)
+  if(TARGET strata-player)
+    install(FILES ${_pk_dir}/linux/strata-player.desktop DESTINATION /usr/share/applications)
+    foreach(_sz 16 32 48 64 128 256 512)
+      install(FILES ${_pk_dir}/icons/hicolor/${_sz}x${_sz}/apps/strata-player.png
+              DESTINATION /usr/share/icons/hicolor/${_sz}x${_sz}/apps)
+    endforeach()
   endif()
   foreach(_t ${_lp_runtime_targets})
     install(CODE "
@@ -70,11 +72,11 @@ if(UNIX AND NOT APPLE)
               PATTERN "pkgconfig" EXCLUDE)
   endif()
 elseif(APPLE)
-  if(TARGET liveu-player)
-    install(TARGETS liveu-player BUNDLE DESTINATION .)
+  if(TARGET strata-player)
+    install(TARGETS strata-player BUNDLE DESTINATION .)
   endif()
-  if(TARGET liveu-cli)
-    install(TARGETS liveu-cli RUNTIME DESTINATION bin)
+  if(TARGET strata-cli)
+    install(TARGETS strata-cli RUNTIME DESTINATION bin)
   endif()
 else() # Windows
   install(TARGETS ${_lp_runtime_targets} RUNTIME DESTINATION .)
@@ -82,10 +84,10 @@ else() # Windows
 endif()
 
 # ---------------------------------------------------------------- CPack common
-set(CPACK_PACKAGE_NAME "liveu-player")
+set(CPACK_PACKAGE_NAME "strata-player")
 set(CPACK_PACKAGE_VENDOR "${LP_PACKAGE_VENDOR}")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
-set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "LiveU Player - video player and stream analyzer")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Strata Player - video player and stream analyzer")
 set(CPACK_PACKAGE_DESCRIPTION "Video player and analyzer for live (SRT, RIST, UDP, RTP, NDI) and file based media, with SCTE-35, caption, timecode, MPEG-TS, scope and audio loudness analysis.")
 set(CPACK_PACKAGE_CONTACT "support@liveu.tv")
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_LIST_DIR}/../LICENSE-THIRD-PARTY.md")
@@ -111,7 +113,7 @@ if(UNIX AND NOT APPLE)
   endif()
 
   # ---- DEB (Ubuntu 24.04): distro Qt6 + distro FFmpeg (has SRT + RIST)
-  set(CPACK_DEBIAN_FILE_NAME "liveu-player_${PROJECT_VERSION}_${_deb_arch}.deb")
+  set(CPACK_DEBIAN_FILE_NAME "strata-player_${PROJECT_VERSION}_${_deb_arch}.deb")
   set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${_deb_arch}")
   set(CPACK_DEBIAN_PACKAGE_SECTION "video")
   set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)            # needs dpkg-dev in the builder
@@ -122,17 +124,24 @@ if(UNIX AND NOT APPLE)
   set(CPACK_DEBIAN_PACKAGE_DEPENDS "${_deb_deps}")
   set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "libndi6 | libndi5")
   set(CPACK_DEBIAN_COMPRESSION_TYPE xz)
+  # Renamed from liveu-player: installing this package replaces the old one.
+  set(CPACK_DEBIAN_PACKAGE_REPLACES "liveu-player")
+  set(CPACK_DEBIAN_PACKAGE_CONFLICTS "liveu-player")
+  set(CPACK_DEBIAN_PACKAGE_PROVIDES "liveu-player")
 
-  # ---- RPM (Rocky 9): distro Qt6, bundled FFmpeg (+ librist) in /opt/liveu-player/lib
-  set(CPACK_RPM_FILE_NAME "liveu-player-${PROJECT_VERSION}.${_lp_march}.rpm")
+  # ---- RPM (Rocky 9): distro Qt6, bundled FFmpeg (+ librist) in /opt/strata-player/lib
+  set(CPACK_RPM_FILE_NAME "strata-player-${PROJECT_VERSION}.${_lp_march}.rpm")
   set(CPACK_RPM_PACKAGE_ARCHITECTURE "${_lp_march}")
   set(CPACK_RPM_PACKAGE_LICENSE "GPLv3")
   set(CPACK_RPM_PACKAGE_GROUP "Applications/Multimedia")
   set(CPACK_RPM_PACKAGE_URL "https://www.liveu.tv")
   set(CPACK_RPM_PACKAGE_AUTOREQ ON)
+  # Renamed from liveu-player: dnf upgrades the old package to this one.
+  set(CPACK_RPM_PACKAGE_OBSOLETES "liveu-player")
+  set(CPACK_RPM_PACKAGE_PROVIDES "liveu-player = ${PROJECT_VERSION}")
   set(CPACK_RPM_PACKAGE_REQUIRES "qt6-qtbase, qt6-qtbase-gui, qt6-qtmultimedia, qt6-qtsvg")
-  # Do not require/provide the bundled libraries (they are private to /opt/liveu-player/lib)
-  set(CPACK_RPM_SPEC_MORE_DEFINE "%global __requires_exclude ^(libav(codec|format|util|filter|device)|libsw(scale|resample)|libpostproc|librist|libebur128)[.]so.*\n%global __provides_exclude_from ^/opt/liveu-player/lib/.*\n%global _build_id_links none\n%global debug_package %{nil}\n%global __strip /bin/true\n%global __brp_check_rpaths %{nil}")
+  # Do not require/provide the bundled libraries (they are private to /opt/strata-player/lib)
+  set(CPACK_RPM_SPEC_MORE_DEFINE "%global __requires_exclude ^(libav(codec|format|util|filter|device)|libsw(scale|resample)|libpostproc|librist|libebur128)[.]so.*\n%global __provides_exclude_from ^/opt/strata-player/lib/.*\n%global _build_id_links none\n%global debug_package %{nil}\n%global __strip /bin/true\n%global __brp_check_rpaths %{nil}")
   set(CPACK_RPM_PACKAGE_DEBUG OFF)
   set(CPACK_RPM_DEBUGINFO_PACKAGE OFF)
   # Directories owned by the base system must not be claimed by this package

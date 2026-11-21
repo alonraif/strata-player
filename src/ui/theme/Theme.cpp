@@ -331,7 +331,7 @@ QString Theme::css(const QColor& c) { return c.alpha() == 255 ? c.name() : rgba(
 
 QString Theme::iconFile(const QString& name, const QColor& c, int px) {
     if (!m_tmp) {
-        m_tmp = new QTemporaryDir(QDir::tempPath() + QStringLiteral("/liveu-player-theme-XXXXXX"));
+        m_tmp = new QTemporaryDir(QDir::tempPath() + QStringLiteral("/strata-player-theme-XXXXXX"));
         // The singleton is never destroyed, so remove the tinted-icon dir explicitly when the app quits.
         if (qApp) connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { delete m_tmp; m_tmp = nullptr; }, Qt::SingleShotConnection);
     }

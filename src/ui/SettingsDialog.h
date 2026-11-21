@@ -18,7 +18,7 @@ signals:
 
 // Preferences window: sidebar + pages, no OK/Cancel - every change is stored in QSettings and broadcast via
 // notifier() right away. Non-modal singleton (SettingsDialog::showSettings); remembers its geometry.
-// Also hosts the static accessors for the persistent settings (QSettings: org LiveU / app LiveU Player).
+// Also hosts the static accessors for the persistent settings (QSettings: org LiveU / app Strata Player).
 class SettingsDialog : public QDialog {
     Q_OBJECT
 public:

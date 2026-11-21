@@ -7,23 +7,23 @@ MNT=$(mktemp -d /tmp/lpdmg.XXXXXX)
 cleanup() { hdiutil detach "$MNT" -force >/dev/null 2>&1 || true; rmdir "$MNT" 2>/dev/null || true; rm -f "${SMOKE:-}" "${SHOT:-}"; }
 trap cleanup EXIT
 hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT" >/dev/null
-APP="$MNT/LiveU Player.app"
+APP="$MNT/Strata Player.app"
 ls -l "$MNT"
 [ -L "$MNT/Applications" ] || { echo "no Applications symlink" >&2; exit 1; }
-CLI="$APP/Contents/MacOS/liveu-cli"
-echo "== liveu-cli --version (from DMG)"; "$CLI" --version
+CLI="$APP/Contents/MacOS/strata-cli"
+echo "== strata-cli --version (from DMG)"; "$CLI" --version
 echo "== dylib check on mounted app"; python3 "$(dirname "${BASH_SOURCE[0]}")/bundle_dylibs.py" verify "$APP"
 echo "== otool: no /opt/homebrew refs"
-! otool -L "$CLI" "$APP/Contents/MacOS/LiveU Player" | grep -E "/opt/homebrew|/usr/local"
+! otool -L "$CLI" "$APP/Contents/MacOS/Strata Player" | grep -E "/opt/homebrew|/usr/local"
 
 # Copy to a scratch dir with a different path to prove it is relocatable and not using Homebrew
 SMOKE=$(mktemp /tmp/lp-smoke.XXXXXX.ts)
 FF=${FFMPEG_PREFIX:-/opt/homebrew/opt/ffmpeg-full}/bin/ffmpeg; [ -x "$FF" ] || FF=ffmpeg
 "$FF" -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=25 -f lavfi -i sine=frequency=440 -t 3 \
   -c:v mpeg2video -c:a mp2 -f mpegts "$SMOKE"
-echo "== liveu-cli --probe"; "$CLI" --probe "$SMOKE" | head -20
+echo "== strata-cli --probe"; "$CLI" --probe "$SMOKE" | head -20
 
-BIN="$APP/Contents/MacOS/LiveU Player"
+BIN="$APP/Contents/MacOS/Strata Player"
 if grep -qa screenshot "$BIN"; then
   SHOT=$(mktemp /tmp/lp-shot.XXXXXX.png)
   echo "== GUI screenshot from DMG"

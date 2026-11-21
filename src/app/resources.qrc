@@ -93,6 +93,6 @@
     <file alias="JetBrainsMonoNL-Regular.ttf">../../resources/fonts/JetBrainsMonoNL-Regular.ttf</file>
   </qresource>
   <qresource prefix="/app">
-    <file alias="liveu-player.png">../../packaging/icons/liveu-player.png</file>
+    <file alias="strata-player.png">../../packaging/icons/strata-player.png</file>
   </qresource>
 </RCC>

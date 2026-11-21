@@ -6,7 +6,7 @@
 
 QJsonObject SessionData::toJson() const {
     QJsonObject o;
-    o["format"] = "liveu-player-session";
+    o["format"] = "strata-player-session";
     o["version"] = 1;
     o["source"] = source;
     o["open_options"] = QJsonObject{{"hwaccel", hwaccel}};
@@ -23,7 +23,8 @@ QJsonObject SessionData::toJson() const {
 }
 
 bool SessionData::fromJson(const QJsonObject& o, SessionData& s) {
-    if (o.value("format").toString() != "liveu-player-session") return false;
+    const QString fmt = o.value("format").toString();
+    if (fmt != "strata-player-session" && fmt != "liveu-player-session") return false;   // pre-rename files too
     s = SessionData();
     s.source = o.value("source").toString();
     s.hwaccel = o.value("open_options").toObject().value("hwaccel").toBool(true);
@@ -55,7 +56,7 @@ bool SessionManager::load(const QString& path, SessionData& s, QString* err) {
     QJsonParseError pe;
     const QJsonDocument d = QJsonDocument::fromJson(f.readAll(), &pe);
     if (d.isNull() || !d.isObject()) { if (err) *err = pe.errorString(); return false; }
-    if (!SessionData::fromJson(d.object(), s)) { if (err) *err = "not a LiveU Player session file"; return false; }
+    if (!SessionData::fromJson(d.object(), s)) { if (err) *err = "not a Strata Player session file"; return false; }
     return true;
 }
 

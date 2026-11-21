@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LiveU Player integration tests (macOS + Linux).
+# Strata Player integration tests (macOS + Linux).
 #
 # Uses an existing build (does not build anything):
 #   BUILD_DIR=build-core tests/integration/run_all.sh
@@ -13,7 +13,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-build-core}"
 case "$BUILD_DIR" in /*) ;; *) BUILD_DIR="$ROOT/$BUILD_DIR" ;; esac
-CLI="$BUILD_DIR/src/core/liveu-cli"
+CLI="$BUILD_DIR/src/core/strata-cli"
 GEN_CC="$BUILD_DIR/tests/gen_cc"
 MEDIA="$ROOT/tests/media/generated"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/lp_integration.XXXXXX")"
@@ -26,7 +26,7 @@ if [ -z "${FFMPEG:-}" ]; then
 fi
 FF=("$FFMPEG" -hide_banner -loglevel error -nostdin -y)
 
-[ -x "$CLI" ] || { echo "liveu-cli not found at $CLI (build target liveu-cli first)"; exit 2; }
+[ -x "$CLI" ] || { echo "strata-cli not found at $CLI (build target strata-cli first)"; exit 2; }
 mkdir -p "$MEDIA"
 
 PIDS=()
@@ -264,7 +264,7 @@ EOF
   else record "UDP live dump-events" FAIL "$(tail -1 "$WORK/udp_dump.err")"; fi
   kill "$SENDPID" 2>/dev/null; wait "$SENDPID" 2>/dev/null
 
-  # --- SRT (ffmpeg listener, liveu-cli caller)
+  # --- SRT (ffmpeg listener, strata-cli caller)
   if "$FFMPEG" -hide_banner -protocols 2>/dev/null | grep -q "^ *srt$"; then
     P=$(free_port); OUT="$WORK/srt_rec"; mkdir -p "$OUT"
     "${FF[@]}" -re -i "$SRC_TS" -c copy -f mpegts "srt://127.0.0.1:$P?mode=listener&latency=120000" >/dev/null 2>&1 &
@@ -310,7 +310,7 @@ EOF
     record "SRT reconnect, recording continues" SKIP "ffmpeg without libsrt"
   fi
 
-  # --- RTP (TS over RTP, header stripped by liveu-cli)
+  # --- RTP (TS over RTP, header stripped by strata-cli)
   P=$(free_port); OUT="$WORK/rtp_rec"; mkdir -p "$OUT"
   "$CLI" --record "rtp://127.0.0.1:$P" --out "$OUT" --duration 4 --file rtp.ts >"$WORK/rtp.json" 2>"$WORK/rtp.err" &
   RECPID=$!; PIDS+=("$RECPID")

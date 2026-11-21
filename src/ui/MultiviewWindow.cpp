@@ -57,7 +57,7 @@ double cpuSeconds() {
 
 
 MultiviewWindow::MultiviewWindow(QWidget* parent) : QWidget(parent, Qt::Window) {
-    setWindowTitle(tr("LiveU Player - Multiviewer"));
+    setWindowTitle(tr("Strata Player - Multiviewer"));
     setAccessibleName(tr("Multiviewer"));
     resize(WindowFit::defaultSize(screen(), QSize(1600, 960)));
     WindowFit::install(this);

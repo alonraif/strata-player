@@ -1,5 +1,5 @@
 #pragma once
-// LiveU Player design system: colour tokens, spacing/radius/size constants, font roles, and the generated
+// Strata Player design system: colour tokens, spacing/radius/size constants, font roles, and the generated
 // app-wide QPalette + QSS.
 //
 // Contract for consumers (panels, widgets, later UI phases):

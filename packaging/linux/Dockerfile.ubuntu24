@@ -1,4 +1,4 @@
-# Builder image for the LiveU Player Ubuntu 24.04 .deb (arch-agnostic: amd64 or arm64).
+# Builder image for the Strata Player Ubuntu 24.04 .deb (arch-agnostic: amd64 or arm64).
 # Qt 6.4 + FFmpeg 6.1 (with libsrt + librist) come from the distro; the .deb depends on the distro runtime packages.
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive

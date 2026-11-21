@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-  Build, test and package LiveU Player for Windows x64 (MSVC 2022 + vcpkg + Inno Setup 6).
+  Build, test and package Strata Player for Windows x64 (MSVC 2022 + vcpkg + Inno Setup 6).
 .DESCRIPTION
-  Produces out\LiveUPlayer-Setup-<ver>.exe. Run from a "x64 Native Tools Command Prompt for VS 2022"
+  Produces out\StrataPlayer-Setup-<ver>.exe. Run from a "x64 Native Tools Command Prompt for VS 2022"
   or let the script import the MSVC environment itself (it does so when cl.exe is not on PATH).
   NOT run on the author's machine (macOS) - first real run needs a Windows host / CI runner.
 .PARAMETER VcpkgRoot   vcpkg checkout (default: $env:VCPKG_ROOT, else .\vcpkg is cloned/bootstrapped)
@@ -30,10 +30,10 @@ function Invoke-Native([string]$What, [scriptblock]$Cmd) {
 }
 
 # --- version from CMakeLists.txt
-$m = Select-String -Path "CMakeLists.txt" -Pattern '^project\(LiveUPlayer VERSION ([0-9.]+)' | Select-Object -First 1
+$m = Select-String -Path "CMakeLists.txt" -Pattern '^project\(StrataPlayer VERSION ([0-9.]+)' | Select-Object -First 1
 if (-not $m) { throw "cannot read version from CMakeLists.txt" }
 $Version = $m.Matches[0].Groups[1].Value
-Write-Host "== LiveU Player $Version"
+Write-Host "== Strata Player $Version"
 
 # --- MSVC environment
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
@@ -79,14 +79,14 @@ if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force $Stage | Out-Null
 Invoke-Native "cmake install" { cmake --install $BuildDir --prefix $Stage }
 
-$exe = Join-Path $Stage "LiveU Player.exe"
-if (-not (Test-Path $exe)) { throw "expected $exe after install (check OUTPUT_NAME of liveu-player)" }
+$exe = Join-Path $Stage "Strata Player.exe"
+if (-not (Test-Path $exe)) { throw "expected $exe after install (check OUTPUT_NAME of strata-player)" }
 $windeployqt = Join-Path $Installed "tools\Qt6\bin\windeployqt.exe"
 if (-not (Test-Path $windeployqt)) { $windeployqt = (Get-Command windeployqt.exe -ErrorAction Stop).Source }
 Invoke-Native "windeployqt" { & $windeployqt --release --no-translations --no-system-d3d-compiler --no-compiler-runtime --dir $Stage $exe }
 
 # FFmpeg + transitive DLLs (vcpkg's applocal step normally already copied them next to the exes in the build dir)
-$srcBin = Get-ChildItem -Recurse $BuildDir -Filter "LiveU Player.exe" | Select-Object -First 1
+$srcBin = Get-ChildItem -Recurse $BuildDir -Filter "Strata Player.exe" | Select-Object -First 1
 $dllDirs = @($srcBin.Directory.FullName, "$Installed\bin")
 foreach ($d in $dllDirs) {
   Get-ChildItem $d -Filter *.dll -ErrorAction SilentlyContinue | ForEach-Object {
@@ -107,8 +107,8 @@ if ((Test-Path $ffmpegExe) -and -not (Test-Path $sample)) {
 $savedPath = $env:PATH
 $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 try {
-  Invoke-Native "liveu-cli --version" { & "$Stage\liveu-cli.exe" --version }
-  if (Test-Path $sample) { Invoke-Native "liveu-cli --probe" { & "$Stage\liveu-cli.exe" --probe $sample } }
+  Invoke-Native "strata-cli --version" { & "$Stage\strata-cli.exe" --version }
+  if (Test-Path $sample) { Invoke-Native "strata-cli --probe" { & "$Stage\strata-cli.exe" --probe $sample } }
 } finally { $env:PATH = $savedPath }
 
 # --- VC++ redistributable
@@ -139,19 +139,19 @@ elseif ($env:LP_SIGN_PFX) {
 if ($signTemplate) {
   Write-Host "== signing staged binaries"
   Get-ChildItem $Stage -Include *.exe, *.dll -Recurse |
-    Where-Object { $_.Name -notmatch '^(Qt6|av|sw|vcruntime|msvcp|concrt)' -or $_.Name -like 'LiveU*' } |
+    Where-Object { $_.Name -notmatch '^(Qt6|av|sw|vcruntime|msvcp|concrt)' -or $_.Name -like 'Strata*' } |
     ForEach-Object { Invoke-Expression ($signTemplate -replace '\$f', "`"$($_.FullName)`"") ; if ($LASTEXITCODE) { throw "signing $($_.Name) failed" } }
 }
 
 # --- installer
 $out = Join-Path $Repo "out"
 $isArgs = @("/DAppVersion=$Version", "/DStageDir=$Stage", "/DRedistDir=$redistDir", "/DOutDir=$out",
-            "/DIconFile=$Repo\packaging\icons\LiveUPlayer.ico")
+            "/DIconFile=$Repo\packaging\icons\StrataPlayer.ico")
 if ($signTemplate) { $isArgs += "/DSIGN"; $isArgs += "/Slp=$($signTemplate -replace '\$f', '$f')" }
-$isArgs += "$Repo\packaging\windows\LiveUPlayer.iss"
+$isArgs += "$Repo\packaging\windows\StrataPlayer.iss"
 Invoke-Native "ISCC" { & $isccPath @isArgs }
 
-$setup = Join-Path $out "LiveUPlayer-Setup-$Version.exe"
+$setup = Join-Path $out "StrataPlayer-Setup-$Version.exe"
 if (-not (Test-Path $setup)) { throw "installer not produced" }
 Get-Item $setup | Format-List Name, Length
 Write-Host "DONE: $setup"

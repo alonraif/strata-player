@@ -4,11 +4,11 @@
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
-  <key>CFBundleIconFile</key><string>LiveUPlayer</string>
+  <key>CFBundleIconFile</key><string>StrataPlayer</string>
   <key>CFBundleIdentifier</key><string>${MACOSX_BUNDLE_GUI_IDENTIFIER}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>${MACOSX_BUNDLE_BUNDLE_NAME}</string>
-  <key>CFBundleDisplayName</key><string>LiveU Player</string>
+  <key>CFBundleDisplayName</key><string>Strata Player</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
   <key>CFBundleVersion</key><string>${MACOSX_BUNDLE_BUNDLE_VERSION}</string>
@@ -20,7 +20,7 @@
   <key>NSHumanReadableCopyright</key><string>Copyright LiveU Ltd. Internal tool. Includes GPL FFmpeg, see LICENSE-THIRD-PARTY.md</string>
 
   <key>NSLocalNetworkUsageDescription</key>
-  <string>LiveU Player receives UDP/RTP multicast and SRT streams and discovers NDI sources on your local network.</string>
+  <string>Strata Player receives UDP/RTP multicast and SRT streams and discovers NDI sources on your local network.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_ndi._tcp</string>
@@ -63,7 +63,7 @@
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
-      <key>CFBundleURLName</key><string>LiveU Player stream URL</string>
+      <key>CFBundleURLName</key><string>Strata Player stream URL</string>
       <key>CFBundleURLSchemes</key><array><string>srt</string><string>rist</string></array>
     </dict>
   </array>

@@ -32,7 +32,7 @@ QString ffmpegFirstLine() { return QString::fromStdString(lp::ffmpegVersionInfo(
 
 QString AboutDialog::diagnostics() {
     QStringList l;
-    l << QStringLiteral("LiveU Player %1 (%2 build)").arg(QApplication::applicationVersion(), buildType());
+    l << QStringLiteral("Strata Player %1 (%2 build)").arg(QApplication::applicationVersion(), buildType());
     l << QString::fromStdString(lp::ffmpegVersionInfo());
     l << QStringLiteral("Qt %1 (built with %2), platform plugin: %3").arg(QString::fromLatin1(qVersion()), QStringLiteral(QT_VERSION_STR), QGuiApplication::platformName());
     l << QStringLiteral("OS: %1").arg(platformString());
@@ -44,7 +44,7 @@ QString AboutDialog::diagnostics() {
 }
 
 AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent) {
-    setWindowTitle(tr("About LiveU Player"));
+    setWindowTitle(tr("About Strata Player"));
     setModal(true);
     setFixedWidth(480);
     auto* root = new QVBoxLayout(this);
@@ -56,7 +56,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent) {
     head->setSpacing(Theme::s4);
     auto* icon = new QLabel;
     icon->setFixedSize(72, 72);
-    QPixmap pm(QStringLiteral(":/app/liveu-player.png"));
+    QPixmap pm(QStringLiteral(":/app/strata-player.png"));
     if (!pm.isNull()) {
         pm.setDevicePixelRatio(devicePixelRatioF());
         icon->setPixmap(pm.scaled(QSize(72, 72) * devicePixelRatioF(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
@@ -64,11 +64,11 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent) {
     head->addWidget(icon, 0, Qt::AlignTop);
     auto* names = new QVBoxLayout;
     names->setSpacing(2);
-    auto* name = new QLabel(tr("LiveU Player"));
+    auto* name = new QLabel(tr("Strata Player"));
     name->setFont(Theme::font(Theme::FontRole::Display));
     auto* ver = new QLabel(tr("Version %1  ·  %2 build").arg(QApplication::applicationVersion(), buildType()));
     ver->setProperty("role", "muted");
-    auto* tag = new QLabel(tr("Video player and stream analyzer for LiveU support engineers."));
+    auto* tag = new QLabel(tr("Video player and stream analyzer by LiveU, for support engineers."));
     tag->setWordWrap(true);
     tag->setProperty("role", "caption");
     names->addStretch(1);
@@ -136,7 +136,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent) {
         lg->addWidget(b, lr, 1);
         ++lr;
     }
-    auto* note = new QLabel(tr("The bundled FFmpeg is built with GPL components, so LiveU Player is for internal use unless its source is also offered under the GPL. Full notices: LICENSE-THIRD-PARTY.md."));
+    auto* note = new QLabel(tr("The bundled FFmpeg is built with GPL components, so Strata Player is for internal use unless its source is also offered under the GPL. Full notices: LICENSE-THIRD-PARTY.md."));
     note->setWordWrap(true);
     note->setProperty("role", "caption");
     lg->setRowMinimumHeight(lr, 12);

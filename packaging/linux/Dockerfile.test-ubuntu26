@@ -1,0 +1,14 @@
+# CI test image for the Ubuntu 26.04 .deb (GitLab install:ubuntu26 job, which runs as a non-root user).
+# Clean ubuntu:26.04 plus the package's runtime dependencies and the test-only tools (Xvfb, Mesa). The
+# dependencies are pulled by installing the current .deb and then removing just the package itself.
+# The apt lists are kept so the job can check dependency resolution with apt-get -s.
+# Build context: the out/ directory with strata-player_*.deb (see push-ci-images.sh).
+FROM ubuntu:26.04
+ENV DEBIAN_FRONTEND=noninteractive
+COPY strata-player_*.deb /tmp/
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends /tmp/strata-player_*_ubuntu26.04_$(dpkg --print-architecture).deb \
+      xvfb xauth libgl1-mesa-dri libegl1 file ca-certificates \
+ && dpkg -r strata-player \
+ && rm -f /tmp/*.deb \
+ && chmod -R a+rX /var/lib/apt/lists /var/cache/apt

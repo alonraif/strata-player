@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Install the package from ./out/ into a FRESH base container and smoke test it.
-# Usage: test-install.sh deb|rpm      (PLATFORM=linux/amd64 to force arch)
+# Usage: test-install.sh deb|rpm      (PLATFORM=linux/amd64 to force arch, UBUNTU=24|26 picks the .deb release, default 24)
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 FMT=${1:?deb|rpm}
 ensure_docker
 PLAT=${PLATFORM:+--platform $PLATFORM}
 case "$FMT" in
-  deb) BASE=ubuntu:24.04 ;;
+  deb) BASE=ubuntu:${UBUNTU:-24}.04 ;;
   rpm) BASE=rockylinux:9 ;;
   *) echo "usage: $0 deb|rpm" >&2; exit 2 ;;
 esac

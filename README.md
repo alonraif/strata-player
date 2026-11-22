@@ -41,9 +41,9 @@ cmake --build build
 open "build/src/app/Strata Player.app"
 ```
 
-### Ubuntu 24.04
+### Ubuntu 24.04 / 26.04
 ```sh
-sudo apt install build-essential cmake ninja-build pkg-config qt6-base-dev qt6-multimedia-dev libgl1-mesa-dev libvulkan-dev \
+sudo apt install build-essential cmake ninja-build pkg-config qt6-base-dev qt6-multimedia-dev qt6-svg-dev libgl1-mesa-dev libvulkan-dev \
   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev nlohmann-json3-dev libebur128-dev libgtest-dev
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 ```
@@ -74,18 +74,20 @@ Everything lands in `out/` (git-ignored). The version is taken from `project(Str
 | Platform | Command | Result |
 |---|---|---|
 | macOS arm64 | `packaging/macos/build-dmg.sh` | `out/Strata-Player-<ver>-arm64.dmg` |
-| Ubuntu 24.04 | `packaging/linux/build-deb.sh` then `packaging/linux/test-install.sh deb` | `out/strata-player_<ver>_<amd64\|arm64>.deb` |
+| Ubuntu 24.04 | `packaging/linux/build-deb.sh` then `packaging/linux/test-install.sh deb` | `out/strata-player_<ver>_ubuntu24.04_<amd64\|arm64>.deb` |
+| Ubuntu 26.04 | `UBUNTU=26 packaging/linux/build-deb.sh` then `UBUNTU=26 packaging/linux/test-install.sh deb` | `out/strata-player_<ver>_ubuntu26.04_<amd64\|arm64>.deb` |
 | Rocky 9 | `packaging/linux/build-rpm.sh` then `packaging/linux/test-install.sh rpm` | `out/strata-player-<ver>.<x86_64\|aarch64>.rpm` |
 | Windows x64 | `powershell -File packaging\windows\build.ps1` | `out\StrataPlayer-Setup-<ver>.exe` |
 
 Linux builds run in Docker (native architecture by default; `PLATFORM=linux/amd64 packaging/linux/build-deb.sh` forces amd64).
 The repo is mounted read-only; the build runs the full ctest suite and `cpack`, then `test-install.sh` installs the package in a
-fresh `ubuntu:24.04` / `rockylinux:9` container and runs `strata-cli --version`, `--probe` on a generated TS file, an `ldd` check, and
+fresh `ubuntu:24.04` / `ubuntu:26.04` / `rockylinux:9` container and runs `strata-cli --version`, `--probe` on a generated TS file, an `ldd` check, and
 the GUI `--screenshot` in offscreen mode. Install layout: `/opt/strata-player/{bin,lib}`, `/usr/bin/strata-player` and
 `/usr/bin/strata-cli` symlinks, desktop entry and icon under `/usr/share`. The DEB uses the distro Qt6 and FFmpeg packages
-(Ubuntu's FFmpeg includes SRT and RIST); the RPM uses distro Qt6 and bundles its own GPL FFmpeg in `/opt/strata-player/lib`.
+(Ubuntu's FFmpeg includes SRT and RIST), so each Ubuntu release needs its own .deb: the 24.04 package does not install on 26.04
+(FFmpeg 6.1 vs 8.0 library packages) and vice versa; the RPM uses distro Qt6 and bundles its own GPL FFmpeg in `/opt/strata-player/lib`.
 
-Install: `sudo apt install ./out/strata-player_*.deb` or `sudo dnf install ./out/strata-player-*.rpm` (needs EPEL for some FFmpeg deps).
+Install: `sudo apt install ./out/strata-player_*_ubuntu$(. /etc/os-release; echo $VERSION_ID)_*.deb` or `sudo dnf install ./out/strata-player-*.rpm` (needs EPEL for some FFmpeg deps).
 
 ### Signing
 - macOS: without credentials the app is ad-hoc signed (works locally, Gatekeeper warns elsewhere). For distribution set
@@ -97,7 +99,7 @@ Install: `sudo apt install ./out/strata-player_*.deb` or `sudo dnf install ./out
 - Linux packages are unsigned.
 
 ### CI
-`.github/workflows/build.yml` builds all four packages (macos-14, ubuntu-24.04, a Rocky 9 container build, windows-2022 with vcpkg
+`.github/workflows/build.yml` builds all five packages (macos-14, Ubuntu 24.04 and 26.04 .debs, a Rocky 9 container build, windows-2022 with vcpkg
 binary caching and Inno Setup via Chocolatey), runs the unit tests, and uploads the packages as artifacts (attached to the release
 on `v*` tags). Signing secrets are optional, see the comments at the top of the file.
 
@@ -105,7 +107,7 @@ The main CI is `.gitlab-ci.yml` on gitlab-rnd-ci.liveu-rnd.com (`cs-tools/strata
 the project CI/CD variable `CI_ENABLED=1` is set (push the CI images first, below). Once enabled it runs on every push to `main`,
 on merge requests, on `v*` tags and from Run pipeline. The instance runners are Kubernetes pods (linux/arm64) that run jobs as a
 non-root user, so the jobs run in prebuilt images from the project registry: the builder images compile, unit-test and package the
-Ubuntu .deb and Rocky .rpm, and the test images (clean distro + runtime dependencies + Xvfb) check that the package's dependencies
+Ubuntu 24.04 and 26.04 .debs and the Rocky .rpm, and the test images (clean distro + runtime dependencies + Xvfb) check that the package's dependencies
 resolve from the distro repositories, unpack it and run the ldd, `--probe` and `--screenshot` smoke tests. After changing a
 Dockerfile in `packaging/linux` or the package dependencies, rebuild and push the images from a machine with Docker:
 

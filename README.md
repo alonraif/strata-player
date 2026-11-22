@@ -82,7 +82,7 @@ Everything lands in `out/` (git-ignored). The version is taken from `project(Str
 The DMG's minimum macOS is not a fixed choice: `build-dmg.sh` bundles FFmpeg, Qt and their dependencies from Homebrew, whose
 bottles are built per macOS release, and sets `LSMinimumSystemVersion` to the newest macOS any bundled library needs. So a DMG
 runs only on the build machine's macOS and later. The supported floor is whatever the oldest GitHub macOS runner builds
-(currently `macos-15`, so macOS 15+); distribute the CI DMG, not one built on a newer Mac.
+(currently `macos-15`, so macOS 15.8.1+ as of November 2026); distribute the CI DMG, not one built on a newer Mac.
 
 Linux builds run in Docker (native architecture by default; `PLATFORM=linux/amd64 packaging/linux/build-deb.sh` forces amd64).
 The repo is mounted read-only; the build runs the full ctest suite and `cpack`, then `test-install.sh` installs the package in a

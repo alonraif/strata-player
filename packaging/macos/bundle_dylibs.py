@@ -214,11 +214,11 @@ def verify(app):
 
 def minos(app):
     """Highest LC_BUILD_VERSION minos over all Mach-O files: the real minimum macOS of the bundle."""
-    best = (0, 0)
+    best = (0, 0, 0)
     for f in all_machos(app):
-        for m in re.finditer(r"minos (\d+)\.(\d+)", run("otool", "-l", f)):
-            best = max(best, (int(m.group(1)), int(m.group(2))))
-    print(f"{best[0]}.{best[1]}")
+        for m in re.finditer(r"minos (\d+)\.(\d+)(?:\.(\d+))?", run("otool", "-l", f)):
+            best = max(best, (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)))
+    print(".".join(map(str, best[:2] if best[2] == 0 else best)))
 
 if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] not in ("bundle", "verify", "minos"):

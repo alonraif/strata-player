@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke tests the package from <out-dir> on THIS Ubuntu 24.04 / Rocky 9 system.
+# Smoke tests the package from <out-dir> on THIS Ubuntu 24.04 / 26.04 / Rocky 9 system (the .deb built for this release).
 # Usage: inside-test-install.sh deb|rpm [out-dir]   (default out-dir: /out)
 #
 # As root (test-install.sh, a fresh distro container): installs the package with apt/dnf, which also pulls its
@@ -15,7 +15,7 @@ OUT=${2:-/out}
 export QT_QPA_PLATFORM=offscreen
 ARCH_DEB=$(dpkg --print-architecture 2>/dev/null || true)
 case "$FMT" in
-  deb) PKG=$(ls "$OUT"/strata-player_*_"$ARCH_DEB".deb | head -1) ;;
+  deb) PKG=$(ls "$OUT"/strata-player_*_"$(. /etc/os-release; echo "$ID$VERSION_ID")"_"$ARCH_DEB".deb | head -1) ;;
   rpm) PKG=$(ls "$OUT"/strata-player-*."$(uname -m)".rpm | head -1) ;;
   *) echo "usage: $0 deb|rpm [out-dir]" >&2; exit 2 ;;
 esac

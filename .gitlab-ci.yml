@@ -4,8 +4,8 @@
 # The instance runners are Kubernetes pods (linux/arm64, tags docker + common-k8) that run jobs as a non-root
 # user, so the pipeline neither builds images nor installs packages: every job runs in a prebuilt image from this
 # project's registry ($CI_REGISTRY_IMAGE/<name>:$BUILDER_TAG):
-#   builder-ubuntu24 / builder-rocky9  compile, unit-test and package (packaging/linux/Dockerfile.ubuntu24/.rocky9)
-#   test-ubuntu24 / test-rocky9        clean distro + runtime deps + Xvfb for the package smoke test (Dockerfile.test-*)
+#   builder-ubuntu24 / builder-ubuntu26 / builder-rocky9  compile, unit-test and package (packaging/linux/Dockerfile.ubuntu24/.ubuntu26/.rocky9)
+#   test-ubuntu24 / test-ubuntu26 / test-rocky9        clean distro + runtime deps + Xvfb for the package smoke test (Dockerfile.test-*)
 # The images are built and pushed from a machine with Docker by packaging/linux/push-ci-images.sh. Run it after
 # changing a Dockerfile in packaging/linux or the package's dependencies, and bump BUILDER_TAG when pipelines on
 # other branches must keep the current images.
@@ -30,8 +30,10 @@ stages: [build, test]
 variables:
   BUILDER_TAG: "1"
   UBUNTU_BUILDER: $CI_REGISTRY_IMAGE/builder-ubuntu24:$BUILDER_TAG
+  UBUNTU26_BUILDER: $CI_REGISTRY_IMAGE/builder-ubuntu26:$BUILDER_TAG
   ROCKY_BUILDER: $CI_REGISTRY_IMAGE/builder-rocky9:$BUILDER_TAG
   UBUNTU_TEST: $CI_REGISTRY_IMAGE/test-ubuntu24:$BUILDER_TAG
+  UBUNTU26_TEST: $CI_REGISTRY_IMAGE/test-ubuntu26:$BUILDER_TAG
   ROCKY_TEST: $CI_REGISTRY_IMAGE/test-rocky9:$BUILDER_TAG
   GIT_DEPTH: "20"
 
@@ -60,6 +62,11 @@ deb:ubuntu24:
   image: $UBUNTU_BUILDER
   script: [bash packaging/linux/inside-build.sh deb]
 
+deb:ubuntu26:
+  extends: .linux-build
+  image: $UBUNTU26_BUILDER
+  script: [bash packaging/linux/inside-build.sh deb]
+
 rpm:rocky9:
   extends: .linux-build
   image: $ROCKY_BUILDER
@@ -70,6 +77,13 @@ install:ubuntu24:
   stage: test
   image: $UBUNTU_TEST
   needs: ["deb:ubuntu24"]
+  timeout: 30m
+  script: [bash packaging/linux/inside-test-install.sh deb "$CI_PROJECT_DIR/out"]
+
+install:ubuntu26:
+  stage: test
+  image: $UBUNTU26_TEST
+  needs: ["deb:ubuntu26"]
   timeout: 30m
   script: [bash packaging/linux/inside-test-install.sh deb "$CI_PROJECT_DIR/out"]
 

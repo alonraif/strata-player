@@ -112,12 +112,26 @@ if(UNIX AND NOT APPLE)
     set(_deb_arch ${_lp_march})
   endif()
 
-  # ---- DEB (Ubuntu 24.04): distro Qt6 + distro FFmpeg (has SRT + RIST)
-  set(CPACK_DEBIAN_FILE_NAME "strata-player_${PROJECT_VERSION}_${_deb_arch}.deb")
+  # ---- DEB (Ubuntu 24.04 / 26.04): distro Qt6 + distro FFmpeg (has SRT + RIST)
+  # The library package names change between releases (24.04: FFmpeg 6.1, libavcodec60; 26.04: FFmpeg 8.0, libavcodec62),
+  # so a .deb only installs on the release it was built on. The release goes into the file name.
+  set(_deb_distro "")
+  if(EXISTS /etc/os-release)
+    file(STRINGS /etc/os-release _os_id REGEX "^ID=")
+    file(STRINGS /etc/os-release _os_ver REGEX "^VERSION_ID=")
+    string(REGEX REPLACE "^ID=\"?([^\"]*)\"?$" "\\1" _os_id "${_os_id}")
+    string(REGEX REPLACE "^VERSION_ID=\"?([^\"]*)\"?$" "\\1" _os_ver "${_os_ver}")
+    if(_os_id AND _os_ver)
+      set(_deb_distro "_${_os_id}${_os_ver}")
+    endif()
+  endif()
+  set(CPACK_DEBIAN_FILE_NAME "strata-player_${PROJECT_VERSION}${_deb_distro}_${_deb_arch}.deb")
   set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${_deb_arch}")
   set(CPACK_DEBIAN_PACKAGE_SECTION "video")
   set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)            # needs dpkg-dev in the builder
-  set(_deb_deps "libqt6widgets6, libqt6multimedia6, libqt6concurrent6, libqt6svg6, libqt6gui6, libqt6core6, qt6-qpa-plugins, libavformat60 (>= 7:6.1), libavcodec60, libavfilter9, libavutil58, libswscale7, libswresample4, libebur128-1")
+  # Shared library dependencies (Qt, FFmpeg, libebur128) come from dpkg-shlibdeps with the builder's package names;
+  # only packages that are loaded at run time without being linked are listed here.
+  set(_deb_deps "qt6-qpa-plugins")
   if(LP_DEB_DEPENDS_EXTRA)
     string(APPEND _deb_deps ", ${LP_DEB_DEPENDS_EXTRA}")
   endif()

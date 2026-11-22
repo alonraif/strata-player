@@ -7,7 +7,7 @@ FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 COPY strata-player_*.deb /tmp/
 RUN apt-get update \
- && apt-get install -y --no-install-recommends /tmp/strata-player_*_$(dpkg --print-architecture).deb \
+ && apt-get install -y --no-install-recommends /tmp/strata-player_*_ubuntu24.04_$(dpkg --print-architecture).deb \
       xvfb xauth libgl1-mesa-dri libegl1 file ca-certificates \
  && dpkg -r strata-player \
  && rm -f /tmp/*.deb \

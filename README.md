@@ -79,6 +79,11 @@ Everything lands in `out/` (git-ignored). The version is taken from `project(Str
 | Rocky 9 | `packaging/linux/build-rpm.sh` then `packaging/linux/test-install.sh rpm` | `out/strata-player-<ver>.<x86_64\|aarch64>.rpm` |
 | Windows x64 | `powershell -File packaging\windows\build.ps1` | `out\StrataPlayer-Setup-<ver>.exe` |
 
+The DMG's minimum macOS is not a fixed choice: `build-dmg.sh` bundles FFmpeg, Qt and their dependencies from Homebrew, whose
+bottles are built per macOS release, and sets `LSMinimumSystemVersion` to the newest macOS any bundled library needs. So a DMG
+runs only on the build machine's macOS and later. The supported floor is whatever the oldest GitHub macOS runner builds
+(currently `macos-14`, so macOS 14+); distribute the CI DMG, not one built on a newer Mac.
+
 Linux builds run in Docker (native architecture by default; `PLATFORM=linux/amd64 packaging/linux/build-deb.sh` forces amd64).
 The repo is mounted read-only; the build runs the full ctest suite and `cpack`, then `test-install.sh` installs the package in a
 fresh `ubuntu:24.04` / `ubuntu:26.04` / `rockylinux:9` container and runs `strata-cli --version`, `--probe` on a generated TS file, an `ldd` check, and

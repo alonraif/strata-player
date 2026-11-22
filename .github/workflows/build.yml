@@ -26,7 +26,7 @@ jobs:
     name: macOS arm64 DMG
     # Off by default (the DMG is built locally); set the repository variable MACOS_BUILD=1 to run it here.
     if: vars.MACOS_BUILD == '1' && contains(fromJSON('["all","macos"]'), inputs.only || 'all')
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       HAVE_CERT: ${{ secrets.APPLE_CERT_P12_BASE64 != '' }}
     steps:

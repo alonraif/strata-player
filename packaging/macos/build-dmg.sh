@@ -2,7 +2,7 @@
 # Build "Strata Player.app" and package it as out/Strata-Player-<ver>-<arch>.dmg
 #
 # Env (all optional):
-#   BUILD_DIR       default build-macos          SKIP_TESTS=1   skip ctest
+#   BUILD_DIR       default build-macos          SKIP_TESTS=1   skip ctest   CTEST_EXCLUDE_REGEX  ctest -E pattern
 #   FFMPEG_PREFIX   default /opt/homebrew/opt/ffmpeg-full
 #   APPLE_DEV_ID    "Developer ID Application: LiveU Ltd (TEAMID)"  -> real signing (hardened runtime)
 #   APPLE_TEAM_ID   team id for notarytool           NOTARY_PROFILE  keychain profile created with
@@ -29,7 +29,7 @@ cmake -S . -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLP_BUILD_GUI=ON
 cmake --build "$BUILD_DIR"
 if [ -z "${SKIP_TESTS:-}" ]; then
   echo "== ctest"
-  QT_QPA_PLATFORM=offscreen ctest --test-dir "$BUILD_DIR" --output-on-failure
+  QT_QPA_PLATFORM=offscreen ctest --test-dir "$BUILD_DIR" --output-on-failure ${CTEST_EXCLUDE_REGEX:+-E "$CTEST_EXCLUDE_REGEX"}
 fi
 
 APP_SRC=$(find "$BUILD_DIR" -name "$APPNAME" -maxdepth 4 -type d | head -1)

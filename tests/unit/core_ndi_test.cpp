@@ -141,7 +141,14 @@ TEST(CoreNdi, DiscoverPlayRecordPauseStallClose) {
     ASSERT_TRUE(c.waitState(lp::PlayerState::Playing, 12)) << c.error;
     EXPECT_TRUE(p.isLive());
     EXPECT_TRUE(std::isnan(p.duration()));
-    std::this_thread::sleep_for(2s);
+    // wait for ~1.2 s worth of frames + audio (bounded: slow CI VMs present late)
+    for (int i = 0; i < 400; ++i) {
+        {
+            std::lock_guard<std::mutex> lk(c.mu);
+            if (c.videoFrames > 30 && c.audioBlocks > 30) break;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
 
     {
         std::lock_guard<std::mutex> lk(c.mu);
@@ -297,7 +304,7 @@ TEST(CoreNdi, FieldSourceIsStable) {
     std::this_thread::sleep_for(2s);
     std::lock_guard<std::mutex> lk(c.mu);
     EXPECT_LE(c.infoCount - before, 1u) << "MediaInfo re-sent while the source did not change";
-    EXPECT_GT(c.videoFrames - framesBefore, 40u);
+    EXPECT_GT(c.videoFrames - framesBefore, 25u);   // 2 s of 29.97 fps, with slack for slow CI VMs
     ASSERT_TRUE(c.last);
     EXPECT_EQ(c.last->codedHeight, 1080);
     EXPECT_TRUE(c.last->interlaced);

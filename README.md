@@ -29,6 +29,11 @@ NDI: download the NDI SDK from <https://ndi.video> (license acceptance required)
 `-DLP_NDI_SDK_DIR=/path/to/NDI-SDK`. NDI is loaded at run time; users need the NDI Runtime installed. Without the SDK the
 app builds and runs, NDI is simply unavailable.
 
+NDI on Linux: copy `libndi.so.6` from the NDI SDK for Linux (`lib/<arch>-linux-gnu/`) to `/usr/local/lib` (or set
+`NDI_RUNTIME_DIR_V6` to its folder) and make sure `avahi-daemon` is installed and running (`sudo systemctl enable --now
+avahi-daemon`): libndi uses it to discover sources. Without avahi, add the sender machines' IPs in
+Settings > General > NDI extra IPs.
+
 NDI timecode: the video shows the timecode stamped on the NDI video (**V**) and audio (**A**) frames. When the sender
 stamps none, NDI synthesizes one from the sender's clock; the player detects that, shows a red **TC MISSING** pill
 for that stream, logs a warning ("NDI video/audio timecode missing") and the Inspector shows `ndi_timecode: MISSING`.

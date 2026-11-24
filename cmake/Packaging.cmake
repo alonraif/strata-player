@@ -137,7 +137,8 @@ if(UNIX AND NOT APPLE)
     string(APPEND _deb_deps ", ${LP_DEB_DEPENDS_EXTRA}")
   endif()
   set(CPACK_DEBIAN_PACKAGE_DEPENDS "${_deb_deps}")
-  set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "libndi6 | libndi5")
+  # NDI (optional): libndi from the NDI SDK; on Linux it discovers sources through a running avahi-daemon
+  set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "avahi-daemon, libavahi-client3")
   set(CPACK_DEBIAN_COMPRESSION_TYPE xz)
   # Renamed from liveu-player: installing this package replaces the old one.
   set(CPACK_DEBIAN_PACKAGE_REPLACES "liveu-player")
@@ -158,6 +159,8 @@ if(UNIX AND NOT APPLE)
   # The xcb plugin's own libs (libxkbcommon-x11, xcb-util-wm/image/keysyms/renderutil) are linked by the plugin and
   # arrive through qt6-qtbase-gui's dependencies; if the Rocky SSH test shows one missing, add it here.
   set(CPACK_RPM_PACKAGE_REQUIRES "qt6-qtbase, qt6-qtbase-gui, qt6-qtmultimedia, qt6-qtsvg, xorg-x11-xauth, xcb-util-cursor")
+  # NDI (optional): libndi needs avahi-libs and a running avahi-daemon for discovery
+  set(CPACK_RPM_PACKAGE_SUGGESTS "avahi")
   # Do not require/provide the bundled libraries (they are private to /opt/strata-player/lib)
   set(CPACK_RPM_SPEC_MORE_DEFINE "%global __requires_exclude ^(libav(codec|format|util|filter|device)|libsw(scale|resample)|libpostproc|librist|libebur128)[.]so.*\n%global __provides_exclude_from ^/opt/strata-player/lib/.*\n%global _build_id_links none\n%global debug_package %{nil}\n%global __strip /bin/true\n%global __brp_check_rpaths %{nil}")
   set(CPACK_RPM_PACKAGE_DEBUG OFF)

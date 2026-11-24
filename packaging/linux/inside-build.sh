@@ -22,6 +22,13 @@ if [ -n "${LP_NDI_SDK_DIR:-}" ]; then
   # let the NDI tests load the SDK's own libndi (the package does not bundle it)
   NDI_LIB="$LP_NDI_SDK_DIR/lib/$(uname -m)-linux-gnu"
   [ -z "${NDI_RUNTIME_DIR_V6:-}" ] && [ -d "$NDI_LIB" ] && export NDI_RUNTIME_DIR_V6="$NDI_LIB"
+  # NDI discovery on Linux needs a running avahi-daemon, which build containers don't have: point the NDI
+  # runtime at this machine by unicast instead (extra IP 127.0.0.1) so the NDI tests find their own sender.
+  if [ -z "${NDI_CONFIG_DIR:-}" ] && ! pgrep -x avahi-daemon >/dev/null 2>&1; then
+    export NDI_CONFIG_DIR="$WRK/ndi-config"
+    mkdir -p "$NDI_CONFIG_DIR"
+    printf '{\n  "ndi": {\n    "networks": { "ips": "127.0.0.1", "discovery": "" }\n  }\n}\n' > "$NDI_CONFIG_DIR/ndi-config.v1.json"
+  fi
 fi
 
 cmake -S . -B "$BLD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLP_BUILD_GUI=ON -DLP_BUILD_TESTS=ON "${EXTRA[@]}"

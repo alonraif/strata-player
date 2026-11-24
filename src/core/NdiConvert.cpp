@@ -356,7 +356,8 @@ AVFrame* ndiVideoToAVFrame(const NDIlib_video_frame_v2_t& v, AVFrame*& pendingFi
     desc.fourcc = (uint32_t)v.FourCC;
     desc.frN = v.frame_rate_N;
     desc.frD = v.frame_rate_D;
-    desc.formatType = type;
+    // field_0 / field_1 alternate on every field: report both as "fields" so the description stays stable
+    desc.formatType = type == NDIlib_frame_format_type_field_1 ? NDIlib_frame_format_type_field_0 : type;
     desc.aspect = v.picture_aspect_ratio;
     desc.pixFmt = pf;
     desc.width = v.xres;

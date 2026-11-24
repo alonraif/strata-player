@@ -1,5 +1,5 @@
 // ndi_send: NDI test source for the integration tests (built only with the NDI SDK).
-//   ndi_send [--name NAME] [--seconds N] [--no-audio] [--no-tc | --no-video-tc | --no-audio-tc] [--tc-start HH:MM:SS:FF]
+//   ndi_send [--name NAME] [--seconds N] [--no-audio] [--no-tc | --no-video-tc | --no-audio-tc] [--tc-start HH:MM:SS:FF] [--fields] [--1080i]
 // Sends 1280x720p25 UYVY moving colour bars + 1 kHz stereo tone + incrementing timecode.
 #include <csignal>
 #include <cstdio>
@@ -23,13 +23,15 @@ int main(int argc, char** argv) {
         else if (a == "--no-video-tc") o.videoTc = false;
         else if (a == "--no-audio-tc") o.audioTc = false;
         else if (a == "--no-tc") o.videoTc = o.audioTc = false;
+        else if (a == "--fields") o.fields = true;                        // field_0 + field_1 per frame
+        else if (a == "--1080i") o.width = 1920, o.height = 1080, o.fpsN = 30000, o.fpsD = 1001, o.fields = true;
         else if (a == "--tc-start" && i + 1 < argc) {   // HH:MM:SS:FF at 25 fps
             int h = 0, m = 0, sec = 0, f = 0;
             std::sscanf(argv[++i], "%d:%d:%d:%d", &h, &m, &sec, &f);
             o.tcStart = ((int64_t)((h * 60 + m) * 60 + sec) * 25 + f) * 10000000LL / 25;
         }
         else {
-            std::cerr << "usage: ndi_send [--name NAME] [--seconds N (0 = until killed)] [--no-audio] [--no-tc | --no-video-tc | --no-audio-tc] [--tc-start HH:MM:SS:FF]\n";
+            std::cerr << "usage: ndi_send [--name NAME] [--seconds N (0 = until killed)] [--no-audio] [--no-tc | --no-video-tc | --no-audio-tc] [--tc-start HH:MM:SS:FF] [--fields] [--1080i]\n";
             return 1;
         }
     }

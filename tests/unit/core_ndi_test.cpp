@@ -30,6 +30,7 @@ public:
     void onInfo(const lp::MediaInfo& i) override {
         std::lock_guard<std::mutex> lk(mu);
         info = i;
+        ++infoCount;
     }
     void onVideoFrame(std::shared_ptr<const lp::VideoFrame> f) override {
         std::lock_guard<std::mutex> lk(mu);
@@ -80,7 +81,7 @@ public:
     lp::MediaInfo info;
     std::shared_ptr<const lp::VideoFrame> last;
     std::shared_ptr<const lp::AudioBlock> lastAudio;
-    uint64_t videoFrames = 0, audioBlocks = 0;
+    uint64_t videoFrames = 0, audioBlocks = 0, infoCount = 0;
     std::vector<lp::AnalysisEvent> events;
 };
 
@@ -99,10 +100,12 @@ const lp::StreamInfo* findStream(const lp::MediaInfo& mi, const std::string& typ
 std::string uniqueName() { return "STRATA-GTEST-" + std::to_string((long)getpid()); }
 
 // Starts the sender and resolves its full network name ("HOST (STRATA-GTEST-pid)").
-bool startAndDiscover(lp::test::NdiTestSender& snd, const std::string& name, std::string& full, bool stampTc = true) {
+bool startAndDiscover(lp::test::NdiTestSender& snd, const std::string& name, std::string& full, bool stampTc = true,
+                      bool fields = false) {
     lp::test::NdiTestSender::Options o;
     o.name = name;
     o.videoTc = o.audioTc = stampTc;
+    if (fields) o.width = 1920, o.height = 1080, o.fpsN = 30000, o.fpsD = 1001, o.fields = true;
     if (!snd.start(o)) return false;
     lp::NdiDiscovery disc;
     if (!disc.start()) return false;
@@ -267,6 +270,41 @@ TEST(CoreNdi, TimecodeStampedAndMissing) {
         }
         p.close();
     }
+}
+
+// Interlaced sources send field_0 / field_1 frames: the stream description must stay stable (no
+// MediaInfo update per field, which made the Inspector flicker), and frames come out woven 1080i.
+TEST(CoreNdi, FieldSourceIsStable) {
+    if (!lp::ndiAvailable()) GTEST_SKIP() << "NDI runtime unavailable: " << lp::ndiStatus();
+    const std::string name = uniqueName() + "-1080I";
+    std::string full;
+    lp::test::NdiTestSender snd;
+    ASSERT_TRUE(startAndDiscover(snd, name, full, true, true)) << "test sender not discovered";
+    NdiCollector c;
+    lp::Player p(&c, nullptr);
+    lp::OpenOptions o;
+    o.url = "ndi://" + full;
+    o.convertRgba = false;
+    ASSERT_TRUE(p.open(o));
+    ASSERT_TRUE(c.waitState(lp::PlayerState::Playing, 10));
+    std::this_thread::sleep_for(1500ms);   // let video + audio descriptions settle
+    uint64_t before, framesBefore;
+    {
+        std::lock_guard<std::mutex> lk(c.mu);
+        before = c.infoCount;
+        framesBefore = c.videoFrames;
+    }
+    std::this_thread::sleep_for(2s);
+    std::lock_guard<std::mutex> lk(c.mu);
+    EXPECT_LE(c.infoCount - before, 1u) << "MediaInfo re-sent while the source did not change";
+    EXPECT_GT(c.videoFrames - framesBefore, 40u);
+    ASSERT_TRUE(c.last);
+    EXPECT_EQ(c.last->codedHeight, 1080);
+    EXPECT_TRUE(c.last->interlaced);
+    const lp::StreamInfo* v = findStream(c.info, "video");
+    ASSERT_NE(v, nullptr);
+    EXPECT_EQ(v->height, 1080);
+    EXPECT_EQ(v->metadata.at("ndi_frame_format"), "fields");
 }
 
 TEST(CoreNdi, MissingSourceTimesOut) {

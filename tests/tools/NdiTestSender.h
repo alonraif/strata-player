@@ -23,6 +23,7 @@ public:
         bool audio = true;
         // stamp a timecode on video / audio frames; false = NDIlib_send_timecode_synthesize (no timecode)
         bool videoTc = true, audioTc = true;
+        bool fields = false;  // send each frame as two fields (field_0 + field_1), like interlaced NDI sources
         int64_t tcStart = 0;  // first timecode, 100 ns units (e.g. 10:00:00:00 = 360000000000)
         double seconds = 0; // 0 = until stop()
     };
@@ -38,7 +39,7 @@ public:
         NDIlib_send_create_t sc;
         sc.p_ndi_name = o_.name.c_str();
         sc.p_groups = nullptr;
-        sc.clock_video = true;  // send_video paces us at the frame rate
+        sc.clock_video = !o_.fields;  // send_video paces us at the frame rate (fields: paced below)
         sc.clock_audio = false;
         send_ = api_->send_create(&sc);
         if (!send_) {
@@ -80,6 +81,7 @@ private:
         int64_t sample = 0;
         const int64_t total = o_.seconds > 0 ? (int64_t)std::llround(o_.seconds * fps) : INT64_MAX;
         const int box = h / 6;
+        const auto t0 = std::chrono::steady_clock::now();
         for (int64_t n = 0; n < total && !stop_; ++n) {
             memcpy(pic.data(), bars.data(), pic.size());
             const int bx = (int)((n * 8) % (w - box)) & ~1, by = (h - box) / 2;
@@ -114,7 +116,19 @@ private:
             v.timecode = o_.videoTc ? tc : NDIlib_send_timecode_synthesize;
             v.p_data = pic.data();
             v.line_stride_in_bytes = stride;
-            api_->send_send_video_v2(send_, &v); // clocked: returns at the frame rate
+            if (!o_.fields) {
+                api_->send_send_video_v2(send_, &v); // clocked: returns at the frame rate
+            } else {
+                // two half-height fields from the even / odd lines, then wait for the next frame time
+                v.yres = h / 2;
+                v.line_stride_in_bytes = stride * 2;
+                v.frame_format_type = NDIlib_frame_format_type_field_0;
+                api_->send_send_video_v2(send_, &v);
+                v.p_data = pic.data() + stride;
+                v.frame_format_type = NDIlib_frame_format_type_field_1;
+                api_->send_send_video_v2(send_, &v);
+                std::this_thread::sleep_until(t0 + std::chrono::microseconds((int64_t)std::llround((double)(n + 1) * 1e6 / fps)));
+            }
             ++frames_;
         }
         finished_ = true;

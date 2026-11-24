@@ -1,5 +1,6 @@
 #include "SourcePopover.h"
 #include <QAction>
+#include <QApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QHBoxLayout>

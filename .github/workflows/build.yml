@@ -185,10 +185,15 @@ jobs:
           "LP_SIGN_PFX=$env:RUNNER_TEMP\sign.pfx" | Out-File -Append $env:GITHUB_ENV
       - name: Install NDI SDK (NDI_SDK_ACCEPT=1, see the Linux jobs)
         if: vars.NDI_SDK_ACCEPT == '1'
+        timeout-minutes: 10
         shell: pwsh
         run: |
           Invoke-WebRequest "https://downloads.ndi.tv/SDK/NDI_SDK/NDI%206%20SDK.exe" -OutFile "$env:RUNNER_TEMP\ndi-sdk.exe"
-          Start-Process "$env:RUNNER_TEMP\ndi-sdk.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait
+          # Inno Setup installer. Wait for the installer process only: Start-Process -Wait also waits for anything
+          # it leaves running, which hung the job.
+          $p = Start-Process "$env:RUNNER_TEMP\ndi-sdk.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-","/NOCANCEL" -PassThru
+          if (-not $p.WaitForExit(480000)) { throw "NDI SDK installer did not finish in 8 minutes" }
+          if ($p.ExitCode -ne 0) { throw "NDI SDK installer failed with exit code $($p.ExitCode)" }
           $d = Get-ChildItem "C:\Program Files\NDI" -Directory | Where-Object { Test-Path "$($_.FullName)\Include\Processing.NDI.Lib.h" } | Select-Object -First 1
           if (-not $d) { throw "NDI SDK not found after install" }
           "LP_NDI_SDK_DIR=$($d.FullName)" | Out-File -Append $env:GITHUB_ENV

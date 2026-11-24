@@ -148,6 +148,12 @@ private:
     QToolButton* m_recBtn = nullptr;
     HealthStrip* m_health = nullptr;
     QTimer* m_msgTimer = nullptr;
+    // Remote display (X11 forwarding): throttled picture, see setupRemoteDisplay()
+    void setupRemoteDisplay();
+    bool m_remote = false;
+    int m_remoteFps = 15;
+    int m_remoteW = 0;
+    qint64 m_remoteLastMs = 0;
 
     WorkspaceManager* m_ws = nullptr;
     QMenu* m_wsMenu = nullptr;

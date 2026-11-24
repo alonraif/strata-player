@@ -36,6 +36,7 @@ public:
     static double prerollSeconds();
     static double openTimeout();
     static bool smoothScaling();
+    static int remoteMaxFps();           // "settings/remoteMaxFps" (default 15): displayed fps cap in remote-display mode
     static int deinterlace();            // -1 auto, 0 off, 1 always
     static void setDeinterlace(int mode);
     static QString recordDir();          // "recorder/dir" (default RecorderPanel::defaultDir())

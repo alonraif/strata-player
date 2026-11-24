@@ -79,6 +79,14 @@ jobs:
         run: packaging/linux/build-deb.sh
       - name: Install in a fresh container and smoke test
         run: packaging/linux/test-install.sh deb
+      - name: SSH X11 forwarding test (sshd + xauth from package deps, Xvfb client)
+        run: packaging/linux/test-ssh-x11.sh ubuntu${{ matrix.ubuntu }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ssh-x11-ubuntu${{ matrix.ubuntu }}
+          path: out/ssh-x11-*.png
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: strata-player-ubuntu${{ matrix.ubuntu }}-deb
@@ -105,6 +113,14 @@ jobs:
         run: packaging/linux/build-rpm.sh
       - name: Install in a fresh container and smoke test
         run: packaging/linux/test-install.sh rpm
+      - name: SSH X11 forwarding test (sshd + xauth from package deps, Xvfb client)
+        run: packaging/linux/test-ssh-x11.sh rocky9
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ssh-x11-rocky9
+          path: out/ssh-x11-*.png
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: strata-player-rocky9-rpm

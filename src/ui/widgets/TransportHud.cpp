@@ -321,6 +321,10 @@ TransportHud::TransportHud(QWidget* area) : QWidget(area), m_area(area) {
     m_back->setShortcutHint(QKeySequence(Qt::Key_Left));
     m_fwd = mk(QStringLiteral("fast-forward"), tr("Forward 5 s"));
     m_fwd->setShortcutHint(QKeySequence(Qt::Key_Right));
+    m_frameBack = mk(QStringLiteral("step-back"), tr("Previous frame"));
+    m_frameBack->setShortcutHint(QKeySequence(Qt::Key_Comma));
+    m_frameFwd = mk(QStringLiteral("step-forward"), tr("Next frame"));
+    m_frameFwd->setShortcutHint(QKeySequence(Qt::Key_Period));
     m_time = new QToolButton(this);
     m_time->setObjectName(QStringLiteral("hudTime"));
     m_time->setFont(Theme::font(Theme::FontRole::MonoNum));
@@ -331,6 +335,8 @@ TransportHud::TransportHud(QWidget* area) : QWidget(area), m_area(area) {
     row->addWidget(m_play);
     row->addWidget(m_back);
     row->addWidget(m_fwd);
+    row->addWidget(m_frameBack);
+    row->addWidget(m_frameFwd);
     row->addSpacing(Theme::s1);
     row->addWidget(m_time);
     row->addStretch(1);
@@ -359,6 +365,8 @@ TransportHud::TransportHud(QWidget* area) : QWidget(area), m_area(area) {
     connect(m_play, &QToolButton::clicked, this, &TransportHud::playPauseClicked);
     connect(m_back, &QToolButton::clicked, this, [this] { emit stepRequested(-5); });
     connect(m_fwd, &QToolButton::clicked, this, [this] { emit stepRequested(5); });
+    connect(m_frameBack, &QToolButton::clicked, this, [this] { emit frameStepRequested(-1); });
+    connect(m_frameFwd, &QToolButton::clicked, this, [this] { emit frameStepRequested(1); });
     connect(m_fs, &QToolButton::clicked, this, &TransportHud::fullscreenClicked);
     connect(m_livePill, &QAbstractButton::clicked, this, &TransportHud::jumpToLiveClicked);
     connect(m_mute, &QToolButton::clicked, this, [this] {
@@ -588,9 +596,19 @@ void TransportHud::setLive(bool live) {
     m_scrubRow->setVisible(!live);
     m_back->setVisible(!live);
     m_fwd->setVisible(!live);
+    m_frameBack->setVisible(!live && m_frameStep);
+    m_frameFwd->setVisible(!live && m_frameStep);
     m_livePill->setVisible(live);
     if (live && m_timeMode == TimeMode::Remaining) m_timeMode = TimeMode::Elapsed;
     updateTimeText();
+    if (layout()) layout()->activate();
+    reposition();
+}
+
+void TransportHud::setFrameStepAvailable(bool on) {
+    m_frameStep = on;
+    m_frameBack->setVisible(!m_live && on);
+    m_frameFwd->setVisible(!m_live && on);
     if (layout()) layout()->activate();
     reposition();
 }

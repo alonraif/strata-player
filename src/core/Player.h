@@ -118,6 +118,11 @@ public:
     void close();                            // stops everything, joins threads (idempotent)
     void setPaused(bool paused);
     bool seek(double seconds);               // files only
+    // Show the next (+1) or previous (-1) frame and stay paused (pauses first if playing). Files with
+    // video only; false for live sources, nothing open or no video. Back-steps seek to the keyframe
+    // at/before the target and decode forward to it (repeated presses accumulate).
+    bool stepFrame(int dir);
+    double frameDuration() const;            // seconds per frame of the presented video (0.04 default)
     void setVolume(float v);
     void setDeinterlace(int mode);
     // Multiviewer controls (thread-safe, take effect immediately):

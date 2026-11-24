@@ -1,5 +1,6 @@
 // Core pipeline tests: probe, headless playback, recording, timecode, lifecycle.
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <fstream>
@@ -426,6 +427,157 @@ TEST_F(CoreMedia, PauseFreezesPosition) {
     p.setPaused(false);
     std::this_thread::sleep_for(300ms);
     EXPECT_GT(p.stats().position, b);
+    p.close();
+}
+
+namespace {
+// Drives Player::stepFrame and waits (with a timeout) for the stepped frame to be presented.
+struct Stepper {
+    Collector& c;
+    lp::Player& p;
+    uint64_t count() {
+        std::lock_guard<std::mutex> lk(c.mu);
+        return c.videoFrames;
+    }
+    double lastPts() {
+        std::lock_guard<std::mutex> lk(c.mu);
+        return c.frames.empty() ? NAN : c.frames.back()->pts;
+    }
+    // wait until no frame was presented for `quiet` seconds (max `sec`)
+    void settle(double quiet = 0.1, double sec = 3.0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t n = count();
+        auto lastChange = t0;
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::duration<double>(sec)) {
+            std::this_thread::sleep_for(10ms);
+            const uint64_t m = count();
+            if (m != n) n = m, lastChange = std::chrono::steady_clock::now();
+            else if (std::chrono::steady_clock::now() - lastChange > std::chrono::duration<double>(quiet)) return;
+        }
+    }
+    // one step; returns the new frame's pts (NaN on refusal/timeout). *extra = frames beyond one.
+    double step(int dir, int* extra = nullptr) {
+        const uint64_t n0 = count();
+        if (!p.stepFrame(dir)) return NAN;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (count() == n0) {
+            if (std::chrono::steady_clock::now() - t0 > 5s) return NAN;
+            std::this_thread::sleep_for(2ms);
+        }
+        settle();
+        if (extra) *extra = (int)(count() - n0) - 1;
+        return lastPts();
+    }
+};
+} // namespace
+
+TEST_F(CoreMedia, FrameStepForwardAndBack) {
+    Collector c;
+    lp::Player p(&c, lp::makeNullAudioOutput(true));
+    EXPECT_FALSE(p.stepFrame(1)); // nothing open
+    EXPECT_FALSE(p.stepFrame(-1));
+    lp::OpenOptions o;
+    o.url = (dir / "mpeg2_tc.ts").string();
+    o.convertRgba = false;
+    ASSERT_TRUE(p.open(o));
+    ASSERT_TRUE(c.waitFor(lp::PlayerState::Playing, 10));
+    Stepper s{c, p};
+    const auto t0 = std::chrono::steady_clock::now();
+    while (s.count() < 5 && std::chrono::steady_clock::now() - t0 < 5s) std::this_thread::sleep_for(5ms);
+    ASSERT_GE(s.count(), 5u);
+    p.setPaused(true);
+    s.settle();
+    ASSERT_EQ(p.state(), lp::PlayerState::Paused);
+    const double fd = 0.04;
+    const double tol = 0.002;
+
+    std::vector<double> pts{s.lastPts()};
+    ASSERT_FALSE(std::isnan(pts[0]));
+    for (int i = 0; i < 5; ++i) {
+        int extra = -1;
+        const double t = s.step(+1, &extra);
+        ASSERT_FALSE(std::isnan(t)) << "forward step " << i << " timed out";
+        EXPECT_EQ(extra, 0) << "forward step " << i;
+        EXPECT_NEAR(t - pts.back(), fd, tol) << "forward step " << i;
+        EXPECT_EQ(p.state(), lp::PlayerState::Paused);
+        pts.push_back(t);
+    }
+    EXPECT_NEAR(p.frameDuration(), fd, 1e-6);
+    for (int i = 1; i <= 2; ++i) {
+        int extra = -1;
+        const double t = s.step(-1, &extra);
+        ASSERT_FALSE(std::isnan(t)) << "back step " << i << " timed out";
+        EXPECT_EQ(extra, 0) << "back step " << i << ": only the target frame may be presented";
+        EXPECT_NEAR(t, pts[pts.size() - 1 - i], tol) << "back step " << i;
+        EXPECT_EQ(p.state(), lp::PlayerState::Paused);
+    }
+
+    // back across GOP boundaries (gop 12, 2 B-frames: frames 11/23 precede I12/I24 in display order)
+    const double first = p.startTime();
+    ASSERT_FALSE(std::isnan(first));
+    auto idx = [&](double t) { return (int)std::lround((t - first) / fd); };
+    for (int key : {12, 24}) {
+        ASSERT_TRUE(p.seekPts(first)); // a plain seek may land on a later keyframe: start over
+        s.settle(0.3);
+        int cur = idx(s.lastPts());
+        for (int guard = 0; cur < key + 1 && guard < 60; ++guard) {
+            const double t = s.step(+1);
+            ASSERT_FALSE(std::isnan(t));
+            cur = idx(t);
+        }
+        ASSERT_EQ(cur, key + 1);
+        for (int want : {key, key - 1, key - 2}) {
+            int extra = -1;
+            const double t = s.step(-1, &extra);
+            ASSERT_FALSE(std::isnan(t)) << "back to frame " << want << " timed out";
+            EXPECT_EQ(idx(t), want) << "pts " << t;
+            EXPECT_NEAR(t, first + want * fd, tol);
+            EXPECT_EQ(extra, 0) << "back to frame " << want;
+        }
+    }
+
+    // fast repeated back presses accumulate: three presses land three frames back
+    {
+        const int cur = idx(s.lastPts());
+        ASSERT_TRUE(p.stepFrame(-1));
+        ASSERT_TRUE(p.stepFrame(-1));
+        ASSERT_TRUE(p.stepFrame(-1));
+        const auto t1 = std::chrono::steady_clock::now();
+        while (idx(s.lastPts()) != cur - 3 && std::chrono::steady_clock::now() - t1 < 5s) std::this_thread::sleep_for(5ms);
+        EXPECT_EQ(idx(s.lastPts()), cur - 3);
+    }
+
+    // stepping while playing pauses; resuming after forward steps plays on to the end
+    p.setPaused(false);
+    ASSERT_TRUE(c.waitFor(lp::PlayerState::Playing, 2));
+    const double t = s.step(+1);
+    ASSERT_FALSE(std::isnan(t));
+    EXPECT_EQ(p.state(), lp::PlayerState::Paused);
+    ASSERT_FALSE(std::isnan(s.step(+1)));
+    const double before = s.lastPts();
+    p.setPaused(false);
+    ASSERT_TRUE(c.waitFor(lp::PlayerState::Ended, 10)) << c.error;
+    {
+        // playback resumed right after the stepped frame (no replay from an earlier keyframe)
+        std::lock_guard<std::mutex> lk(c.mu);
+        auto it = std::find_if(c.frames.begin(), c.frames.end(), [&](auto& f) { return f->pts == before; });
+        ASSERT_NE(it, c.frames.end());
+        ASSERT_NE(it + 1, c.frames.end());
+        EXPECT_NEAR((*(it + 1))->pts - before, fd, tol);
+    }
+    p.close();
+    EXPECT_FALSE(p.stepFrame(1));
+}
+
+TEST(CoreLifecycle, FrameStepRefusedForLive) {
+    Collector c;
+    lp::Player p(&c, lp::makeNullAudioOutput(true));
+    lp::OpenOptions o;
+    o.url = "udp://127.0.0.1:45996"; // nobody sends here
+    o.openTimeoutSec = 30;
+    ASSERT_TRUE(p.open(o));
+    EXPECT_FALSE(p.stepFrame(1));
+    EXPECT_FALSE(p.stepFrame(-1));
     p.close();
 }
 

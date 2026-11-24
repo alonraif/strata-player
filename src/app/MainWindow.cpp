@@ -325,6 +325,8 @@ void MainWindow::buildUi() {
 
     connect(m_hud, &TransportHud::playPauseClicked, this, &MainWindow::togglePlay);
     connect(m_hud, &TransportHud::stepRequested, this, &MainWindow::seekRelative);
+    connect(m_hud, &TransportHud::frameStepRequested, this, &MainWindow::stepFrame);
+    m_hud->setFrameStepAvailable(true);
     connect(m_hud, &TransportHud::seekRequested, this, &MainWindow::seekTo);
     connect(m_hud, &TransportHud::fullscreenClicked, this, &MainWindow::toggleFullscreen);
     connect(m_hud, &TransportHud::jumpToLiveClicked, this, [this] {
@@ -429,6 +431,14 @@ void MainWindow::buildActions() {
     m_actFwd->setShortcut(Qt::Key_Right);
     decorate(m_actFwd, "fast-forward");
     connect(m_actFwd, &QAction::triggered, this, [this] { seekRelative(5); });
+    m_actFrameBack = new QAction(tr("Previous frame"), this);
+    m_actFrameBack->setShortcut(Qt::Key_Comma);
+    decorate(m_actFrameBack, "step-back");
+    connect(m_actFrameBack, &QAction::triggered, this, [this] { stepFrame(-1); });
+    m_actFrameFwd = new QAction(tr("Next frame"), this);
+    m_actFrameFwd->setShortcut(Qt::Key_Period);
+    decorate(m_actFrameFwd, "step-forward");
+    connect(m_actFrameFwd, &QAction::triggered, this, [this] { stepFrame(1); });
 
     // J / K / L: shuttle back / pause / play (L while playing = forward 5 s; the core has no reverse play)
     m_actShuttleJ = new QAction(tr("Shuttle back (5 s)"), this);
@@ -566,7 +576,7 @@ void MainWindow::buildActions() {
     m_hud->setOptionsMenu(m_hudMenu);
 
     // Window-scoped shortcuts that also work in fullscreen (menu bar hidden)
-    for (QAction* a : {m_actPlay, m_actStop, m_actBack, m_actFwd, m_actShuttleJ, m_actShuttleK, m_actShuttleL, m_actVolUp,
+    for (QAction* a : {m_actPlay, m_actStop, m_actBack, m_actFwd, m_actFrameBack, m_actFrameFwd, m_actShuttleJ, m_actShuttleK, m_actShuttleL, m_actVolUp,
                        m_actVolDown, m_actMute, m_actFullscreen, m_actExitFs, m_actRec, m_actSnap, m_actCopyFrame})
         addAction(a);
 }
@@ -701,6 +711,8 @@ void MainWindow::buildMenus() {
     mp->addSeparator();
     mp->addAction(m_actBack);
     mp->addAction(m_actFwd);
+    mp->addAction(m_actFrameBack);
+    mp->addAction(m_actFrameFwd);
     mp->addAction(m_actShuttleJ);
     mp->addAction(m_actShuttleK);
     mp->addAction(m_actShuttleL);
@@ -1085,6 +1097,18 @@ void MainWindow::seekRelative(double dt) {
     m_hud->wake();
 }
 
+void MainWindow::stepFrame(int dir) {
+    if (!m_bridge->isOpen() || m_live) {
+        if (m_bridge->isOpen() && m_live) m_video->showOsd(QStringLiteral("radio"), tr("Live: frame stepping unavailable"));
+        return;
+    }
+    if (!m_bridge->player().stepFrame(dir)) return;
+    m_paused = true; // the core pauses; onState confirms
+    m_stepOsd = dir < 0 ? -1 : 1;
+    updateTransportUi();
+    m_hud->wake();
+}
+
 void MainWindow::applyVolume() {
     m_bridge->setVolume(m_muted ? 0.f : float(m_volume));
 }
@@ -1170,7 +1194,7 @@ void MainWindow::updateTransportUi() {
     m_actSnap->setEnabled(open);
     m_actCopyFrame->setEnabled(open);
     const bool seekable = open && !m_live;
-    for (QAction* a : {m_actBack, m_actFwd, m_actShuttleJ}) a->setEnabled(seekable);
+    for (QAction* a : {m_actBack, m_actFwd, m_actFrameBack, m_actFrameFwd, m_actShuttleJ}) a->setEnabled(seekable);
     m_hud->setPlaying(playing);
     m_hud->setLive(open && m_live && m_state != lp::PlayerState::Opening);
     m_hud->setAtLiveEdge(playing);
@@ -1264,6 +1288,15 @@ void MainWindow::onInfo(const lp::MediaInfo& info) {
 void MainWindow::onFrame(std::shared_ptr<const lp::VideoFrame> f) {
     if (m_video->frame() == nullptr && !f->timecode.empty()) m_hud->setTimecode(QString::fromStdString(f->timecode));
     m_video->setFrame(f);
+    if (m_stepOsd != 0) {
+        QString text = tr("Frame %1").arg(Format::time(f->pts - timeOffset(), 3));
+        if (!f->timecode.empty()) text += QStringLiteral("  ·  ") + QString::fromStdString(f->timecode);
+        else if (const double fd = m_bridge->player().frameDuration(); fd > 0)
+            text += QStringLiteral("  ·  ") + Format::timecode(f->pts - timeOffset(), 1.0 / fd);
+        m_video->showOsd(m_stepOsd < 0 ? QStringLiteral("step-back") : QStringLiteral("step-forward"), text);
+        if (!f->timecode.empty()) m_hud->setTimecode(QString::fromStdString(f->timecode));
+        m_stepOsd = 0;
+    }
     if (m_dScopes->isVisible()) m_scopes->updateFrame(f);
     m_graphs->addVideoFrameInfo(f->pts, f->pictType, f->packetSize);
 }

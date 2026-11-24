@@ -213,6 +213,19 @@ struct Player::Impl {
     bool audioRunning = false;
     double audioFirstRaw = 0;
     std::atomic<double> videoStartPts{NAN};
+    // frame stepping (stream pts). A back-step is an exact seek: the input thread seeks to the
+    // keyframe at/before the target and the presenter drops the decoded frames before it.
+    std::mutex stepMutex;                      // serializes stepFrame/seek/setPaused hand-offs
+    std::atomic<double> frameDurSec{0.04};     // duration of the last presented frame
+    std::atomic<double> pendingExact{NAN};     // exact target for the next doSeek
+    std::atomic<double> exactTarget{NAN};      // active exact target (frames of exactSerial)
+    std::atomic<int> exactSerial{-1};
+    // the demuxer may land after the requested keyframe (mpegts seeks by timestamp search): exact
+    // seeks start this many seconds early; learned (doubled) whenever a seek overshoots
+    std::atomic<double> exactBackoff{0};
+    std::atomic<int> exactRetries{0};          // retries of the current exact seek
+    std::atomic<bool> resyncOnResume{false};   // forward steps moved video past the paused audio
+    int exactCheckedSerial = -1;               // presenter thread
 
     Impl(IPlayerListener* l, std::unique_ptr<IAudioOutput> a) : listener(l), audioOut(std::move(a)) {
         ts.setEventCallback([this](const AnalysisEvent& ev) {
@@ -735,10 +748,14 @@ struct Player::Impl {
             ts.reset();
         }
         if (r < 0) {
+            pendingExact = NAN;
             emitSimple(EventType::Warning, "seek failed: " + avErr(r));
             return;
         }
         const int s = ++serial;
+        const double exact = pendingExact.exchange(NAN);
+        exactSerial = s;
+        exactTarget = exact;
         videoQ.clear();
         audioQ.clear();
         frameQ.clear();
@@ -761,7 +778,8 @@ struct Player::Impl {
             sys.invalidate();
             audioWrittenPts = NAN;
         }
-        if (paused) forcePresentOne = true;
+        // an exact seek presents the target frame itself, never the keyframe before it
+        if (paused && std::isnan(exact)) forcePresentOne = true;
         if (state.load() == PlayerState::Ended) setState(PlayerState::Playing);
     }
 
@@ -1005,7 +1023,13 @@ struct Player::Impl {
 
     void deliverFrames(VideoDecoder& vd, std::vector<std::shared_ptr<VideoFrame>>& ready, int mySerial) {
         for (auto& vf : ready) {
-            if (std::isnan(videoStartPts.load()) && serial.load() == mySerial) videoStartPts = vf->pts;
+            if (std::isnan(videoStartPts.load()) && serial.load() == mySerial) {
+                // exact seek: audio restarts with the target frame, not the keyframe before it
+                const double ex = exactTarget.load();
+                if (std::isnan(ex) || exactSerial.load() != mySerial || std::isnan(vf->pts) ||
+                    vf->pts >= ex - frameDuration(vd) / 2)
+                    videoStartPts = vf->pts;
+            }
             FrameItem fi;
             fi.frame = std::move(vf);
             fi.serial = mySerial;
@@ -1263,7 +1287,7 @@ struct Player::Impl {
         int curSerial = serial.load();
         double frameDur = 0.04;
         while (!abortReq) {
-            if (paused.load() && !forcePresentOne.load()) {
+            if (paused.load() && !forcePresentOne.load() && std::isnan(exactTarget.load())) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 continue;
             }
@@ -1279,12 +1303,15 @@ struct Player::Impl {
             }
             if (fi.eof) {
                 frameQ.popFront();
+                if (fi.serial == exactSerial.load()) exactTarget = NAN;
                 videoDone = true;
                 checkEnded();
                 continue;
             }
             if (fi.duration > 0) frameDur = fi.duration;
+            frameDurSec = frameDur;
             const double pts = fi.frame->pts;
+            if (handleExact(fi, frameDur)) continue;
             if (forcePresentOne.exchange(false) || !opts.realtime || std::isnan(pts)) {
                 frameQ.popFront();
                 present(fi.frame, 0);
@@ -1349,6 +1376,45 @@ struct Player::Impl {
             frameQ.popFront();
             present(fi.frame, diff);
         }
+    }
+
+    // Exact seek (frame step): drop the frames before the target without presenting them or
+    // touching the clock, then show the target. Returns true if the frame was consumed.
+    bool handleExact(const FrameItem& fi, double frameDur) {
+        const double ex = exactTarget.load();
+        if (std::isnan(ex)) return false;
+        if (fi.serial != exactSerial.load()) { // a retry seek is on its way: nothing here is wanted
+            frameQ.popFront();
+            return true;
+        }
+        const double pts = fi.frame->pts;
+        if (exactCheckedSerial != fi.serial) {
+            exactCheckedSerial = fi.serial;
+            // the demuxer landed after the target (e.g. on the next GOP): seek further back
+            const double back = exactBackoff.load();
+            if (!std::isnan(pts) && pts > ex + frameDur / 2 && exactRetries.load() < 5 && back < 8.0) {
+                const double nb = std::min(8.0, back <= 0 ? 0.5 : back * 2);
+                ++exactRetries;
+                if (std::getenv("LP_DEBUG_SYNC")) fprintf(stderr, "[step] landed at %.3f past target %.3f, backing off %.1f s\n", pts, ex, nb);
+                exactBackoff = nb;
+                exactSerial = -1;
+                pendingExact = ex;
+                seekTarget = std::max(0.0, ex - containerStartSec.load() - nb);
+                seekReq = true;
+                frameQ.popFront();
+                return true;
+            }
+        }
+        if (!std::isnan(pts) && pts < ex - frameDur / 2) {
+            frameQ.popFront();
+            return true;
+        }
+        exactTarget = NAN;
+        if (!paused.load()) return false; // resume resync: present through the normal (clocked) path
+        forcePresentOne = false;
+        frameQ.popFront();
+        present(fi.frame, 0);
+        return true;
     }
 
     // Presentation against a SharedClock (multiviewer synced mode). Returns true if the frame was
@@ -1654,6 +1720,14 @@ struct Player::Impl {
         audioOutputOk = false;
         audioClockReady = !opts.realtime;
         lastPresentedPts = NAN;
+        frameDurSec = 0.04;
+        pendingExact = NAN;
+        exactTarget = NAN;
+        exactSerial = -1;
+        exactBackoff = 0;
+        exactRetries = 0;
+        resyncOnResume = false;
+        exactCheckedSerial = -1;
         {
             std::lock_guard<std::mutex> lk(clockMutex);
             sys = SysClock{};
@@ -1744,8 +1818,22 @@ void Player::close() { d->close(); }
 
 void Player::setPaused(bool p) {
     if (!d->running) return;
+    std::lock_guard<std::mutex> lk(d->stepMutex);
     const PlayerState s = d->state.load();
     if (s != PlayerState::Playing && s != PlayerState::Paused && s != PlayerState::Buffering) return;
+    if (!p && d->resyncOnResume.exchange(false) && !d->live.load()) {
+        // forward steps moved the picture past the (paused) audio: restart both from the next frame
+        double t = d->pendingExact.load();
+        if (std::isnan(t)) t = d->exactTarget.load();
+        const double last = d->lastPresentedPts.load();
+        if (std::isnan(t) && !std::isnan(last)) t = last + d->frameDurSec.load();
+        if (!std::isnan(t)) {
+            d->exactRetries = 0;
+            d->pendingExact = t;
+            d->seekTarget = std::max(0.0, t - d->containerStartSec.load() - d->exactBackoff.load());
+            d->seekReq = true;
+        }
+    }
     d->paused = p;
     if (d->audioOut) d->audioOut->setPaused(p);
     {
@@ -1757,10 +1845,61 @@ void Player::setPaused(bool p) {
 
 bool Player::seek(double seconds) {
     if (!d->running || d->live.load() || std::isnan(d->durationSec.load())) return false;
+    std::lock_guard<std::mutex> lk(d->stepMutex);
+    d->pendingExact = NAN;
+    d->resyncOnResume = false;
     d->seekTarget = std::max(0.0, seconds);
     d->seekReq = true;
     return true;
 }
+
+bool Player::stepFrame(int dir) {
+    if (dir == 0 || !d->running || d->live.load() || std::isnan(d->durationSec.load()) || !d->videoActive.load()) return false;
+    const PlayerState s = d->state.load();
+    if (s != PlayerState::Playing && s != PlayerState::Paused && s != PlayerState::Buffering && s != PlayerState::Ended)
+        return false;
+    if (s == PlayerState::Ended) { // past the last frame: stay put, stepping back still works
+        if (dir > 0) return false;
+        d->paused = true;
+        if (d->audioOut) d->audioOut->setPaused(true);
+        {
+            std::lock_guard<std::mutex> lk(d->clockMutex);
+            d->sys.setPaused(true);
+        }
+        d->setState(PlayerState::Paused);
+    } else if (!d->paused.load()) {
+        setPaused(true);
+    }
+    std::lock_guard<std::mutex> lk(d->stepMutex);
+    const double fd = d->frameDurSec.load();
+    // an exact step still in flight: accumulate from its target
+    double pending = d->pendingExact.load();
+    if (std::isnan(pending)) pending = d->exactTarget.load();
+    double target;
+    if (dir > 0) {
+        if (std::isnan(pending)) {
+            d->forcePresentOne = true; // the presenter shows the next queued frame (waits for one)
+            d->resyncOnResume = true;
+            return true;
+        }
+        target = pending + fd;
+    } else {
+        const double base = std::isnan(pending) ? d->lastPresentedPts.load() : pending;
+        if (std::isnan(base)) return false;
+        target = base - fd;
+        const double first = d->startTimeSec.load();
+        if (!std::isnan(first) && target < first) target = first;
+    }
+    d->forcePresentOne = false;
+    d->resyncOnResume = false;
+    d->exactRetries = 0;
+    d->pendingExact = target;
+    d->seekTarget = std::max(0.0, target - d->containerStartSec.load() - d->exactBackoff.load());
+    d->seekReq = true;
+    return true;
+}
+
+double Player::frameDuration() const { return d->frameDurSec.load(); }
 
 void Player::setSharedClock(std::shared_ptr<SharedClock> clock) {
     std::lock_guard<std::mutex> lk(d->clockMutex);

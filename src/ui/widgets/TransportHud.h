@@ -11,7 +11,7 @@
 //
 // Layout (two rows inside a rounded dark pill, max 760 px wide, 16 px above the bottom edge):
 //   [=================== scrubber with keyframe / SCTE-35 ticks ===================]
-//   [play] [-5 s] [+5 s]  0:12 / 1:30                 [LIVE] [mute][volume] [options] [fullscreen]
+//   [play] [-5 s] [+5 s] [|<] [>|]  0:12 / 1:30                 [LIVE] [mute][volume] [options] [fullscreen]
 // For live sources the scrubber row is hidden and the LIVE pill offers "jump to live".
 //
 // Auto-hide: after 2.5 s without mouse movement over the video it fades out (in 150 ms / out 300 ms) and the
@@ -50,7 +50,8 @@ public:
     bool isOpen() const { return m_open; }
     void setPlaying(bool playing);        // paused = not playing -> HUD stays visible
     bool isPlaying() const { return m_playing; }
-    void setLive(bool live);              // hides the scrubber + skip buttons, shows the LIVE pill
+    void setLive(bool live);              // hides the scrubber + skip / frame-step buttons, shows the LIVE pill
+    void setFrameStepAvailable(bool on);  // show the previous / next frame buttons (off by default)
     void setDuration(double sec);         // NaN = unknown
     void setPosition(double sec);         // ignored while the user drags the scrubber
     void setTimecode(const QString& tc);  // source timecode of the current frame (optional)
@@ -87,6 +88,7 @@ signals:
     void playPauseClicked();
     void seekRequested(double sec);       // absolute, source relative (on scrub release / click / keys)
     void stepRequested(double deltaSec);  // -5 / +5 buttons
+    void frameStepRequested(int dir);     // previous (-1) / next (+1) frame buttons
     void volumeChanged(double v01);
     void muteToggled(bool muted);
     void jumpToLiveClicked();
@@ -117,10 +119,11 @@ private:
     QWidget* m_scrubRow = nullptr;
     HudSlider* m_scrub = nullptr;
     HudSlider* m_vol = nullptr;
-    IconButton *m_play = nullptr, *m_back = nullptr, *m_fwd = nullptr, *m_mute = nullptr, *m_opts = nullptr, *m_fs = nullptr;
+    IconButton *m_play = nullptr, *m_back = nullptr, *m_fwd = nullptr, *m_frameBack = nullptr, *m_frameFwd = nullptr, *m_mute = nullptr, *m_opts = nullptr, *m_fs = nullptr;
     QToolButton* m_time = nullptr;
     HudLivePill* m_livePill = nullptr;
 
+    bool m_frameStep = false;   // owner handles frameStepRequested
     bool m_liveKnown = false;   // setLive() has applied a state at least once
     bool m_open = false, m_playing = false, m_live = false, m_muted = false, m_autoHide = true;
     bool m_hover = false, m_menuOpen = false, m_cursorHidden = false, m_shown = false;

@@ -78,6 +78,7 @@ private:
     void togglePlay();
     void stopPlayback();
     void seekRelative(double dt);
+    void stepFrame(int dir);
     void seekTo(double relSec);
     void changeVolume(double delta);
     void setMuted(bool muted);
@@ -160,7 +161,7 @@ private:
             *m_actBurnIn = nullptr, *m_actReopen = nullptr, *m_actFullscreen = nullptr, *m_actExitFs = nullptr,
             *m_actMute = nullptr, *m_actVolUp = nullptr, *m_actVolDown = nullptr, *m_actBack = nullptr,
             *m_actFwd = nullptr, *m_actShuttleJ = nullptr, *m_actShuttleK = nullptr, *m_actShuttleL = nullptr,
-            *m_actSettings = nullptr, *m_actMultiview = nullptr;
+            *m_actFrameBack = nullptr, *m_actFrameFwd = nullptr, *m_actSettings = nullptr, *m_actMultiview = nullptr;
     QMenu* m_recentMenu = nullptr;       // under the toolbar Open button
     QMenu* m_recentMenuFile = nullptr;   // File menu (a QMenu cannot live in two native menus on macOS)
     QMenu* m_deintMenu = nullptr;
@@ -184,6 +185,7 @@ private:
     std::vector<lp::AnalysisEvent> m_scteEvts;    // SCTE-35 cues seen so far (HUD ticks)
     std::vector<lp::AnalysisEvent> m_pendingScte; // cues read ahead of playback, shown at their splice pts
     bool m_paused = false;
+    int m_stepOsd = 0;                  // frame step in flight: OSD shown when its frame arrives (-1 / +1)
     bool m_live = true;
     bool m_reconnecting = false;
     double m_duration = NAN;

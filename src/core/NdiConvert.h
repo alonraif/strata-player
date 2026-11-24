@@ -17,9 +17,10 @@ struct NdiVideoDesc {
     float aspect = 0;                   // picture aspect ratio, 0 = square pixels
     int pixFmt = -1;                    // AVPixelFormat of the converted frame
     std::string matrix;                 // "bt709", "bt601", "bt2020"
+    int tcStamped = -1;                 // 1 = sender stamps a timecode, 0 = missing (synthesized by NDI), -1 = unknown
     bool operator==(const NdiVideoDesc& o) const {
         return valid == o.valid && width == o.width && height == o.height && frN == o.frN && frD == o.frD && fourcc == o.fourcc &&
-               formatType == o.formatType && aspect == o.aspect && pixFmt == o.pixFmt && matrix == o.matrix;
+               formatType == o.formatType && aspect == o.aspect && pixFmt == o.pixFmt && matrix == o.matrix && tcStamped == o.tcStamped;
     }
     bool operator!=(const NdiVideoDesc& o) const { return !(*this == o); }
 };
@@ -27,11 +28,23 @@ struct NdiVideoDesc {
 struct NdiAudioDesc {
     bool valid = false;
     int sampleRate = 0, channels = 0;
-    bool operator==(const NdiAudioDesc& o) const { return valid == o.valid && sampleRate == o.sampleRate && channels == o.channels; }
+    int tcStamped = -1;                 // as NdiVideoDesc::tcStamped
+    bool operator==(const NdiAudioDesc& o) const {
+        return valid == o.valid && sampleRate == o.sampleRate && channels == o.channels && tcStamped == o.tcStamped;
+    }
     bool operator!=(const NdiAudioDesc& o) const { return !(*this == o); }
 };
 
 std::string ndiFourccText(uint32_t fourcc);
+
+// Did the sender stamp this frame's timecode? When a sender stamps none (NDIlib_send_timecode_synthesize)
+// the receiver still gets one: the NDI runtime synthesizes it from the sender's UTC clock (100 ns since
+// 1970), so it runs alongside the frame timestamp. Stamped timecodes are time-of-day values (< 24 h) or
+// at least far from the timestamp. Note: when only one stream (e.g. audio) is left unstamped, NDI derives
+// its timecode from the other stream, so that case looks stamped.
+bool ndiTimecodeStamped(int64_t timecode, int64_t timestamp);
+// "HH:MM:SS:FF" (time of day mod 24 h) for an NDI timecode at the given rate; "" when invalid.
+std::string ndiTimecodeText(int64_t timecode, int frN, int frD);
 // Decodes %XX escapes in the part after ndi:// (URLs pasted from elsewhere).
 std::string ndiSourceNameFromUrlPart(const std::string& rest);
 

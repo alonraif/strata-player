@@ -1,12 +1,36 @@
 // NDI frame conversion, MediaInfo and probe. See NdiConvert.h.
 #include "NdiConvert.h"
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 #include "MediaInfoBuilder.h"
 #include "NdiLib.h"
 
 namespace lp::detail {
+
+bool ndiTimecodeStamped(int64_t timecode, int64_t timestamp) {
+    constexpr int64_t kUndefined = INT64_MAX;      // NDIlib_send_timecode_synthesize / NDIlib_recv_timestamp_undefined
+    constexpr int64_t kDay = 864000000000LL;      // 24 h in 100 ns
+    if (timecode == kUndefined || timecode < 0) return false;
+    if (timecode < kDay) return true;             // time of day: stamped by the sender
+    if (timestamp == kUndefined || timestamp <= 0) return true; // can't tell: give the sender the benefit of the doubt
+    const int64_t d = timecode > timestamp ? timecode - timestamp : timestamp - timecode;
+    return d > 20000000LL;                        // synthesized timecodes stay within ~2 s of the send time
+}
+
+std::string ndiTimecodeText(int64_t timecode, int frN, int frD) {
+    if (timecode == INT64_MAX || timecode < 0 || frN <= 0 || frD <= 0) return {};
+    const int64_t day = 864000000000LL;
+    const int64_t t = timecode % day;
+    const int64_t secs = t / 10000000;
+    const int nominal = std::max(1, (int)std::lround((double)frN / frD));
+    const int ff = std::clamp((int)((t % 10000000) * nominal / 10000000), 0, nominal - 1);
+    char b[32];
+    std::snprintf(b, sizeof(b), "%02d:%02d:%02d:%02d", (int)(secs / 3600), (int)(secs / 60 % 60), (int)(secs % 60), ff);
+    return b;
+}
 
 std::string ndiFourccText(uint32_t fourcc) {
     std::string s;
@@ -108,6 +132,7 @@ MediaInfo buildNdiMediaInfo(const std::string& url, const std::string& sourceNam
         s.hdrFormat = "SDR";
         s.metadata["ndi_fourcc"] = ndiFourccText(v.fourcc);
         s.metadata["ndi_frame_format"] = v.formatType == 1 ? "progressive" : v.formatType == 0 ? "interleaved" : "fields";
+        if (v.tcStamped >= 0) s.metadata["ndi_timecode"] = v.tcStamped ? "stamped by the sender" : "MISSING (synthesized by NDI from the sender clock)";
         mi.streams.push_back(std::move(s));
     }
     if (a.valid) {
@@ -128,6 +153,7 @@ MediaInfo buildNdiMediaInfo(const std::string& url, const std::string& sourceNam
         s.sampleFmt = "fltp";
         s.bitsPerSample = 32;
         s.bitRate = (int64_t)a.sampleRate * a.channels * 32;
+        if (a.tcStamped >= 0) s.metadata["ndi_timecode"] = a.tcStamped ? "stamped by the sender" : "MISSING (synthesized by NDI from the sender clock)";
         mi.streams.push_back(std::move(s));
     }
     return mi;

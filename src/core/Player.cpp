@@ -1858,6 +1858,22 @@ struct Player::Impl {
 #endif
     }
 
+    // NDI timecode presence per stream: warn when the sender stamps none (NDI synthesizes it) and when it
+    // comes back. -1 = no frame seen yet.
+    std::atomic<int64_t> ndiAudioTc{INT64_MAX};
+    std::atomic<int> ndiAudioTcStamped{-1};
+    std::atomic<int> ndiTcSeen[2] = {{-1}, {-1}};
+    void noteNdiTimecode(bool audio, bool stamped) {
+        const int now = stamped ? 1 : 0;
+        const int was = ndiTcSeen[audio ? 1 : 0].exchange(now);
+        if (was == now) return;
+        const char* what = audio ? "audio" : "video";
+        if (!stamped)
+            emitSimple(EventType::Warning, std::string("NDI ") + what + " timecode missing: the sender stamps no timecode (NDI synthesizes one from the sender clock)");
+        else if (was == 0)
+            emitSimple(EventType::Info, std::string("NDI ") + what + " timecode present again (stamped by the sender)");
+    }
+
     void ndiVideoLoop() {
 #if defined(LP_HAVE_NDI)
         const NDIlib_v6* api = ndiApi();
@@ -1877,6 +1893,8 @@ struct Player::Impl {
             if (t != NDIlib_frame_type_video) continue;
             const int64_t when = ndiFrameTime(v.timestamp, v.timecode);
             const int64_t tc = v.timecode;
+            const bool vStamped = ndiTimecodeStamped(v.timecode, v.timestamp);
+            if (std::getenv("LP_DEBUG_NDI_TC")) fprintf(stderr, "[ndi-tc] video tc=%lld ts=%lld\n", (long long)v.timecode, (long long)v.timestamp);
             const size_t bytes = (size_t)std::max(0, v.line_stride_in_bytes) * (size_t)std::max(0, v.yres);
             NdiVideoDesc desc;
             std::string err;
@@ -1887,9 +1905,11 @@ struct Player::Impl {
             if (!err.empty() && err != lastErr) emitSimple(EventType::Warning, err);
             lastErr = err;
             if (desc.valid) {
+                desc.tcStamped = vStamped ? 1 : 0;
                 std::lock_guard<std::mutex> lk(ndiDescMutex);
                 if (desc != ndiV) ndiV = desc, infoDirty = true;
             }
+            noteNdiTimecode(false, vStamped);
             if (!f) continue; // first field of a pair, or unsupported
             const AVRational fr{desc.frN, desc.frD};
             if (fr.num > 0 && fr.den > 0 && av_cmp_q(fr, vd.frameRate) != 0) {
@@ -1898,7 +1918,7 @@ struct Player::Impl {
             }
             const double pts = ndiPts(when);
             f->pts = f->best_effort_timestamp = std::isnan(pts) ? AV_NOPTS_VALUE : std::llround(pts * 1e7);
-            attachNdiTimecode(f, tc, desc.frN, desc.frD);
+            if (vStamped) attachNdiTimecode(f, tc, desc.frN, desc.frD); // a synthesized one is not the sender's timecode
             f->opaque = (void*)(intptr_t)bytes;
             if (listener) {
                 PacketStat ps;
@@ -1918,6 +1938,13 @@ struct Player::Impl {
                 {
                     std::lock_guard<std::mutex> lk(statsMutex);
                     st.videoFramesDecoded++;
+                }
+                const int aSt = ndiAudioTcStamped.load();
+                const std::string aTc = aSt >= 0 ? ndiTimecodeText(ndiAudioTc.load(), desc.frN, desc.frD) : std::string();
+                for (auto& vf : ready) {
+                    vf->videoTcStamped = vStamped ? 1 : 0;
+                    vf->audioTcStamped = (int8_t)aSt;
+                    vf->audioTimecode = aSt == 1 ? aTc : std::string();
                 }
                 deliverFrames(vd, ready, serial.load());
             }
@@ -1943,11 +1970,17 @@ struct Player::Impl {
             }
             if (t != NDIlib_frame_type_audio) continue;
             const int64_t when = ndiFrameTime(a.timestamp, a.timecode);
+            if (std::getenv("LP_DEBUG_NDI_TC")) fprintf(stderr, "[ndi-tc] audio tc=%lld ts=%lld n=%d\n", (long long)a.timecode, (long long)a.timestamp, a.no_samples);
             const size_t bytes = (size_t)std::max(0, a.no_samples) * (size_t)std::max(0, a.no_channels) * sizeof(float);
             std::string err;
             AVFrame* f = ndiAudioToAVFrame(a, &err);
+            const bool aStamped = ndiTimecodeStamped(a.timecode, a.timestamp);
+            ndiAudioTc = a.timecode;
+            ndiAudioTcStamped = aStamped ? 1 : 0;
+            noteNdiTimecode(true, aStamped);
             NdiAudioDesc desc;
             desc.valid = a.sample_rate > 0 && a.no_channels > 0;
+            desc.tcStamped = aStamped ? 1 : 0;
             desc.sampleRate = a.sample_rate;
             desc.channels = a.no_channels;
             api->recv_free_audio_v3(recv, &a);
@@ -1988,6 +2021,10 @@ struct Player::Impl {
     // ------------------------------------------------------------ lifecycle
     void resetForOpen() {
         abortReq = false;
+        ndiAudioTc = INT64_MAX;
+        ndiAudioTcStamped = -1;
+        ndiTcSeen[0] = -1;
+        ndiTcSeen[1] = -1;
         videoQ.setAbort(false);
         audioQ.setAbort(false);
         frameQ.setAbort(false);

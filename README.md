@@ -29,6 +29,11 @@ NDI: download the NDI SDK from <https://ndi.video> (license acceptance required)
 `-DLP_NDI_SDK_DIR=/path/to/NDI-SDK`. NDI is loaded at run time; users need the NDI Runtime installed. Without the SDK the
 app builds and runs, NDI is simply unavailable.
 
+NDI timecode: the video shows the timecode stamped on the NDI video (**V**) and audio (**A**) frames. When the sender
+stamps none, NDI synthesizes one from the sender's clock; the player detects that, shows a red **TC MISSING** pill
+for that stream, logs a warning ("NDI video/audio timecode missing") and the Inspector shows `ndi_timecode: MISSING`.
+If a sender stamps only one stream, NDI derives the other stream's timecode from it, so that case shows as stamped.
+
 FFmpeg is built GPL in all packages. See `LICENSE-THIRD-PARTY.md`.
 
 ## Build from source

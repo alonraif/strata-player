@@ -21,6 +21,9 @@ public:
         int fpsN = 25, fpsD = 1;
         int sampleRate = 48000, channels = 2;
         bool audio = true;
+        // stamp a timecode on video / audio frames; false = NDIlib_send_timecode_synthesize (no timecode)
+        bool videoTc = true, audioTc = true;
+        int64_t tcStart = 0;  // first timecode, 100 ns units (e.g. 10:00:00:00 = 360000000000)
         double seconds = 0; // 0 = until stop()
     };
     ~NdiTestSender() { stop(); }
@@ -84,7 +87,7 @@ private:
                 uint8_t* p = &pic[(size_t)y * stride + (size_t)bx * 2];
                 for (int x = 0; x < box; x += 2, p += 4) p[0] = 128, p[1] = 235, p[2] = 128, p[3] = 235;
             }
-            const int64_t tc = (int64_t)std::llround((double)n * 1e7 / fps);
+            const int64_t tc = o_.tcStart + (int64_t)std::llround((double)n * 1e7 / fps);
             if (o_.audio) {
                 for (int c = 0; c < o_.channels; ++c)
                     for (int i = 0; i < spf; ++i)
@@ -94,7 +97,7 @@ private:
                 a.sample_rate = o_.sampleRate;
                 a.no_channels = o_.channels;
                 a.no_samples = spf;
-                a.timecode = tc;
+                a.timecode = o_.audioTc ? tc : NDIlib_send_timecode_synthesize;
                 a.FourCC = NDIlib_FourCC_audio_type_FLTP;
                 a.p_data = reinterpret_cast<uint8_t*>(audio.data());
                 a.channel_stride_in_bytes = spf * (int)sizeof(float);
@@ -108,7 +111,7 @@ private:
             v.frame_rate_D = o_.fpsD;
             v.picture_aspect_ratio = (float)w / (float)h;
             v.frame_format_type = NDIlib_frame_format_type_progressive;
-            v.timecode = tc;
+            v.timecode = o_.videoTc ? tc : NDIlib_send_timecode_synthesize;
             v.p_data = pic.data();
             v.line_stride_in_bytes = stride;
             api_->send_send_video_v2(send_, &v); // clocked: returns at the frame rate

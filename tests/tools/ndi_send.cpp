@@ -1,5 +1,5 @@
 // ndi_send: NDI test source for the integration tests (built only with the NDI SDK).
-//   ndi_send [--name NAME] [--seconds N] [--no-audio]
+//   ndi_send [--name NAME] [--seconds N] [--no-audio] [--no-tc | --no-video-tc | --no-audio-tc] [--tc-start HH:MM:SS:FF]
 // Sends 1280x720p25 UYVY moving colour bars + 1 kHz stereo tone + incrementing timecode.
 #include <csignal>
 #include <cstdio>
@@ -20,8 +20,16 @@ int main(int argc, char** argv) {
         if (a == "--name" && i + 1 < argc) o.name = argv[++i];
         else if (a == "--seconds" && i + 1 < argc) o.seconds = std::atof(argv[++i]);
         else if (a == "--no-audio") o.audio = false;
+        else if (a == "--no-video-tc") o.videoTc = false;
+        else if (a == "--no-audio-tc") o.audioTc = false;
+        else if (a == "--no-tc") o.videoTc = o.audioTc = false;
+        else if (a == "--tc-start" && i + 1 < argc) {   // HH:MM:SS:FF at 25 fps
+            int h = 0, m = 0, sec = 0, f = 0;
+            std::sscanf(argv[++i], "%d:%d:%d:%d", &h, &m, &sec, &f);
+            o.tcStart = ((int64_t)((h * 60 + m) * 60 + sec) * 25 + f) * 10000000LL / 25;
+        }
         else {
-            std::cerr << "usage: ndi_send [--name NAME] [--seconds N (0 = until killed)] [--no-audio]\n";
+            std::cerr << "usage: ndi_send [--name NAME] [--seconds N (0 = until killed)] [--no-audio] [--no-tc | --no-video-tc | --no-audio-tc] [--tc-start HH:MM:SS:FF]\n";
             return 1;
         }
     }

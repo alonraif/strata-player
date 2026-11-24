@@ -99,9 +99,10 @@ const lp::StreamInfo* findStream(const lp::MediaInfo& mi, const std::string& typ
 std::string uniqueName() { return "STRATA-GTEST-" + std::to_string((long)getpid()); }
 
 // Starts the sender and resolves its full network name ("HOST (STRATA-GTEST-pid)").
-bool startAndDiscover(lp::test::NdiTestSender& snd, const std::string& name, std::string& full) {
+bool startAndDiscover(lp::test::NdiTestSender& snd, const std::string& name, std::string& full, bool stampTc = true) {
     lp::test::NdiTestSender::Options o;
     o.name = name;
+    o.videoTc = o.audioTc = stampTc;
     if (!snd.start(o)) return false;
     lp::NdiDiscovery disc;
     if (!disc.start()) return false;
@@ -225,6 +226,47 @@ TEST(CoreNdi, DiscoverPlayRecordPauseStallClose) {
     p.close();
     EXPECT_LT(std::chrono::steady_clock::now() - t0, 2s);
     EXPECT_EQ(p.state(), lp::PlayerState::Idle);
+}
+
+TEST(CoreNdi, TimecodeStampedAndMissing) {
+    if (!lp::ndiAvailable()) GTEST_SKIP() << "NDI runtime unavailable: " << lp::ndiStatus();
+    for (const bool stamp : {true, false}) {
+        SCOPED_TRACE(stamp ? "stamped" : "missing");
+        const std::string name = uniqueName() + (stamp ? "-TC" : "-NOTC");
+        std::string full;
+        lp::test::NdiTestSender snd;
+        ASSERT_TRUE(startAndDiscover(snd, name, full, stamp)) << "test sender not discovered";
+        NdiCollector c;
+        lp::Player p(&c, nullptr);
+        lp::OpenOptions o;
+        o.url = "ndi://" + full;
+        o.convertRgba = false;
+        ASSERT_TRUE(p.open(o));
+        ASSERT_TRUE(c.waitState(lp::PlayerState::Playing, 10));
+        // wait until frames carry the audio state too
+        std::shared_ptr<const lp::VideoFrame> f;
+        for (int i = 0; i < 300; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(c.mu);
+                f = c.last;
+            }
+            if (f && f->audioTcStamped >= 0) break;
+            std::this_thread::sleep_for(20ms);
+        }
+        ASSERT_TRUE(f);
+        EXPECT_EQ(f->videoTcStamped, stamp ? 1 : 0);
+        EXPECT_EQ(f->audioTcStamped, stamp ? 1 : 0);
+        if (stamp) {
+            EXPECT_EQ(f->timecode.size(), 11u) << f->timecode;
+            EXPECT_EQ(f->audioTimecode.size(), 11u) << f->audioTimecode;
+            EXPECT_FALSE(c.waitEvent("timecode missing", 0.5));
+        } else {
+            EXPECT_TRUE(f->timecode.empty()) << f->timecode;
+            EXPECT_TRUE(c.waitEvent("NDI video timecode missing", 3));
+            EXPECT_TRUE(c.waitEvent("NDI audio timecode missing", 3));
+        }
+        p.close();
+    }
 }
 
 TEST(CoreNdi, MissingSourceTimesOut) {

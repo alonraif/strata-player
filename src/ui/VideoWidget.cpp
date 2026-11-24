@@ -589,7 +589,18 @@ void VideoWidget::drawOverlays(QPainter& p, const QRectF& vr) {
         p.drawLine(QPointF(c.x(), c.y() - 14), QPointF(c.x(), c.y() + 14));
     }
     qreal leftY = vr.top() + m;
-    if (m_showTc && !m_frame->timecode.empty()) {
+    if (m_showTc && m_frame->videoTcStamped >= 0) {
+        // NDI: the timecode stamped on the video and on the audio, or a red "missing" pill per stream
+        const auto pill = [&](const QString& label, int stamped, const std::string& tc) {
+            const bool ok = stamped == 1 && !tc.empty();
+            const QString text = ok ? label + QStringLiteral("  ") + QString::fromStdString(tc) : label + QStringLiteral("  ") + tr("TC MISSING");
+            const QRectF r = Chip::paint(p, QPointF(vr.left() + m, leftY), text, ok ? Chip::Kind::Neutral : Chip::Kind::Err, {}, true,
+                                         &mono, ok ? QStringLiteral("clock") : QStringLiteral("triangle-exclamation-point"));
+            leftY = r.bottom() + Theme::s1 * scale;
+        };
+        pill(tr("V"), m_frame->videoTcStamped, m_frame->timecode);
+        if (m_frame->audioTcStamped >= 0) pill(tr("A"), m_frame->audioTcStamped, m_frame->audioTimecode);
+    } else if (m_showTc && !m_frame->timecode.empty()) {
         const QRectF r = Chip::paint(p, QPointF(vr.left() + m, leftY), QString::fromStdString(m_frame->timecode),
                                      Chip::Kind::Neutral, {}, true, &mono, QStringLiteral("clock"));
         leftY = r.bottom() + Theme::s1 * scale;

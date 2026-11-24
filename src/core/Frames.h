@@ -35,7 +35,11 @@ struct VideoFrame {
     bool interlaced = false, topFieldFirst = false;
     bool deinterlaced = false;     // rgba went through the deinterlacer (OpenOptions::deinterlace)
     int64_t packetSize = 0;        // bytes of the coded frame
-    std::string timecode;          // "HH:MM:SS:FF" (";" for drop-frame) from SEI/GOP/tmcd, may be empty
+    std::string timecode;          // "HH:MM:SS:FF" (";" for drop-frame) from SEI/GOP/tmcd/NDI, may be empty
+    // NDI only: whether the sender stamped a timecode on the video / the latest audio frame
+    // (1 stamped, 0 missing = synthesized by NDI, -1 not NDI / no audio) and the latest audio timecode.
+    int8_t videoTcStamped = -1, audioTcStamped = -1;
+    std::string audioTimecode;
     std::string captionText;       // current CC1 caption text (rolled-up lines joined by '\n'), may be empty
     std::optional<HdrMetadata> hdr;
     int afd = -1;                  // active format description code, -1 if none

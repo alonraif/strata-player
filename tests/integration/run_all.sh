@@ -8,6 +8,8 @@
 #   FFMPEG      ffmpeg binary (default: ffmpeg in PATH, else /opt/homebrew/opt/ffmpeg-full/bin/ffmpeg)
 #   REGEN=1     regenerate media in tests/media/generated even if present
 #   SKIP_LIVE=1 skip the network (UDP/SRT/RTP/HLS/RTMP) tests
+#   SKIP_NDI=1  skip the NDI tests (also skipped when strata-cli reports NDI unavailable or
+#               tests/ndi_send was not built, i.e. the build has no NDI SDK)
 set -u
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -184,8 +186,9 @@ fi
 
 if "$CLI" --dump-events "$WORK/nope.mp4" >/dev/null 2>"$WORK/nope.err"; then record "open error -> exit!=0" FAIL "exit code 0";
 elif [ -s "$WORK/nope.err" ]; then record "open error -> exit!=0" PASS; else record "open error -> exit!=0" FAIL "no stderr message"; fi
-if "$CLI" --dump-events "ndi://NOSUCH" 2>"$WORK/ndi.err" >/dev/null; then record "NDI without SDK -> error" FAIL;
-elif grep -q "NDI" "$WORK/ndi.err"; then record "NDI without SDK -> error" PASS; else record "NDI without SDK -> error" FAIL "$(cat "$WORK/ndi.err")"; fi
+# without the SDK: "NDI support not built"; with it: "NDI source not found" after the timeout
+if "$CLI" --dump-events "ndi://NOSUCH" --timeout 2 2>"$WORK/ndi.err" >/dev/null; then record "NDI missing source -> error" FAIL;
+elif grep -q "NDI" "$WORK/ndi.err"; then record "NDI missing source -> error" PASS; else record "NDI missing source -> error" FAIL "$(cat "$WORK/ndi.err")"; fi
 
 if [ -z "${SKIP_LIVE:-}" ]; then
   echo "== live tests"
@@ -356,6 +359,44 @@ EOF
     record "RTMP play (ffmpeg -listen)" PASS
   else record "RTMP play (ffmpeg -listen)" FAIL "$(tail -1 "$WORK/rtmp.err")"; fi
   kill "$SENDPID" 2>/dev/null; wait "$SENDPID" 2>/dev/null
+fi
+
+# --- NDI (needs a build with the NDI SDK and the NDI runtime; ndi_send is the test source)
+NDI_SEND="$BUILD_DIR/tests/ndi_send"
+if [ -n "${SKIP_NDI:-}" ]; then
+  record "NDI" SKIP "SKIP_NDI set"
+elif [ ! -x "$NDI_SEND" ]; then
+  record "NDI" SKIP "ndi_send not built (no NDI SDK)"
+elif ! "$CLI" --ndi-list --ndi-wait 0 >/dev/null 2>"$WORK/ndi_avail.err"; then
+  record "NDI" SKIP "$(tail -1 "$WORK/ndi_avail.err")"
+else
+  echo "== NDI tests"
+  FFPROBE="$(dirname "$FFMPEG")/ffprobe"; [ -x "$FFPROBE" ] || FFPROBE=ffprobe
+  NDINAME="STRATA-TEST-$$"
+  "$NDI_SEND" --name "$NDINAME" --seconds 60 >/dev/null 2>"$WORK/ndi_send.err" &
+  NDIPID=$!; PIDS+=("$NDIPID")
+  "$CLI" --ndi-list --ndi-wait 4 >"$WORK/ndi_list.txt" 2>"$WORK/ndi_list.err"
+  NDIFULL="$(grep -F "($NDINAME)" "$WORK/ndi_list.txt" | head -1 | cut -f1)"
+  if [ -n "$NDIFULL" ]; then
+    record "NDI discovery (--ndi-list)" PASS "$NDIFULL"
+    NDIURL="ndi://$NDIFULL"
+    if "$CLI" --probe "$NDIURL" --json >"$WORK/ndi_probe.json" 2>"$WORK/ndi_probe.err" && pycheck "$WORK/ndi_probe.json" \
+       "d['container']['format_name']=='NDI' and $V['width']==1280 and $V['height']==720 and abs($V['avg_frame_rate']-25)<0.01 and d['streams'][1]['channels']==2 and d['streams'][1]['sample_rate']==48000" 2>>"$WORK/ndi_probe.err"; then
+      record "NDI probe 1280x720p25 + 2ch" PASS
+    else record "NDI probe 1280x720p25 + 2ch" FAIL "$(tail -1 "$WORK/ndi_probe.err")"; fi
+    dump_check "NDI play 5 s (frames, timecode)" "$NDIURL" \
+      "s['video_frames']>=100 and s['audio_frames']>=100 and s['stats']['video_frames_decoded']>=100 and any(e['type']=='timecode' for e in events) and any(e['title'].startswith('NDI connected') for e in events) and s['meters']['channels']==2 and abs(s['meters']['peak_db'][0]+20)<1" --duration 5
+    OUT="$WORK/ndi_rec"; mkdir -p "$OUT"
+    if "$CLI" --record "$NDIURL" --out "$OUT" --duration 5 --file ndi.mkv >"$WORK/ndi_rec.json" 2>"$WORK/ndi_rec.err" && \
+       pycheck "$WORK/ndi_rec.json" "not d['raw_mode'] and d['file_count']==1 and d['bytes_written']>100000 and d['current_file'].endswith('.mkv')" 2>>"$WORK/ndi_rec.err" && \
+       "$FFPROBE" -v error -show_entries stream=codec_name,width,height,channels -show_entries format=duration -of json "$OUT/ndi.mkv" >"$WORK/ndi_rec_probe.json" 2>>"$WORK/ndi_rec.err" && \
+       pycheck "$WORK/ndi_rec_probe.json" "d['streams'][0]['codec_name']=='ffv1' and d['streams'][0]['width']==1280 and d['streams'][1]['codec_name']=='pcm_f32le' and d['streams'][1]['channels']==2 and float(d['format']['duration'])>3.5" 2>>"$WORK/ndi_rec.err"; then
+      record "NDI record 5 s (FFV1+PCM mkv)" PASS
+    else record "NDI record 5 s (FFV1+PCM mkv)" FAIL "$(tail -1 "$WORK/ndi_rec.err")"; fi
+  else
+    record "NDI discovery (--ndi-list)" FAIL "test source $NDINAME not listed"
+  fi
+  kill "$NDIPID" 2>/dev/null; wait "$NDIPID" 2>/dev/null
 fi
 
 echo

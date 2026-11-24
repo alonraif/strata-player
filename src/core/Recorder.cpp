@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include "SourceUrl.h"
 
@@ -698,6 +699,468 @@ RecordingStatus RemuxRecorder::status() const {
     RecordingStatus s = status_;
     s.droppedBytes = droppedBytes_.load();
     s.droppedPackets = droppedPkts_.load();
+    if (s.active) s.seconds = steadyNow() - startTime_;
+    return s;
+}
+
+
+// ====================================================================== EncodeRecorder
+
+static constexpr size_t kEncodeMaxQueueBytes = 512u * 1024 * 1024; // uncompressed backlog cap
+
+EncodeRecorder::EncodeRecorder() = default;
+EncodeRecorder::~EncodeRecorder() { stop(); }
+
+void EncodeRecorder::setEventSink(EventSink sink, std::function<double()> wallclock) {
+    sink_ = std::move(sink);
+    wallclock_ = std::move(wallclock);
+}
+
+void EncodeRecorder::emit(const std::string& title, const nlohmann::json& data, EventType type) {
+    if (!sink_) return;
+    AnalysisEvent ev;
+    ev.type = type;
+    ev.title = title;
+    ev.data = data;
+    ev.wallclock = wallclock_ ? wallclock_() : 0;
+    sink_(std::move(ev));
+}
+
+bool EncodeRecorder::start(const RecordOptions& opts, const std::string& autoBase, bool expectVideo, int audioRate, int audioChannels,
+                           std::string* error) {
+    if (active_.load()) {
+        if (error) *error = "already recording";
+        return false;
+    }
+    if (writer_.joinable()) writer_.join();
+    if (!avcodec_find_encoder(AV_CODEC_ID_FFV1) || !avcodec_find_encoder(AV_CODEC_ID_PCM_F32LE)) {
+        if (error) *error = "FFmpeg has no FFV1 / PCM encoder";
+        return false;
+    }
+    opts_ = opts;
+    splitFileName(opts, autoBase, ".mkv", base_, ext_);
+    if (!ensureDir(opts.directory, error)) return false;
+    expectVideo_ = expectVideo;
+    wantRate_ = audioRate > 0 && audioChannels > 0 ? audioRate : 0;
+    wantChannels_ = wantRate_ ? audioChannels : 0;
+    {
+        std::lock_guard<std::mutex> lk(statusMutex_);
+        status_ = RecordingStatus{};
+        status_.rawMode = false;
+        status_.active = true;
+    }
+    {
+        std::lock_guard<std::mutex> qk(qMutex_);
+        queue_.clear();
+        queueBytes_ = 0;
+        stopReq_ = false;
+    }
+    part_ = opts.splitBytes ? 1 : 0;
+    partsOpened_ = 0;
+    closedBytes_ = 0;
+    startPts_ = NAN;
+    lastPtsSeen_ = NAN;
+    droppedFrames_ = 0;
+    droppedBytes_ = 0;
+    lastDropWarn_ = 0;
+    startTime_ = steadyNow();
+    writer_ = std::thread([this] { writerLoop(); });
+    active_ = true;
+    emit("recording armed (encode FFV1 + PCM, starts at next frame)", {{"action", "start"}, {"raw", false}, {"encode", true}});
+    return true;
+}
+
+void EncodeRecorder::push(const AVFrame* f, bool video, double pts, AVRational rate) {
+    if (!active_.load() || !f) return;
+    size_t bytes = 0;
+    if (video) {
+        const int sz = av_image_get_buffer_size((AVPixelFormat)f->format, f->width, f->height, 1);
+        bytes = sz > 0 ? (size_t)sz : 0;
+    } else {
+        bytes = (size_t)f->nb_samples * (size_t)std::max(1, f->ch_layout.nb_channels) * sizeof(float);
+    }
+    bool warn = false;
+    {
+        std::lock_guard<std::mutex> qk(qMutex_);
+        if (stopReq_) return;
+        if (queueBytes_ + bytes > kEncodeMaxQueueBytes) {
+            ++droppedFrames_;
+            droppedBytes_ += bytes;
+            const double now = steadyNow();
+            if (now - lastDropWarn_ > 5.0) lastDropWarn_ = now, warn = true;
+        } else {
+            Item it;
+            it.frame = av_frame_clone(f);
+            if (!it.frame) return;
+            it.video = video;
+            it.pts = pts;
+            it.rate = rate;
+            it.bytes = bytes;
+            queueBytes_ += bytes;
+            queue_.push_back(it);
+            qCv_.notify_one();
+        }
+    }
+    if (warn)
+        emit("recorder backlog full - dropping frames (encoder or disk too slow)",
+             {{"dropped_frames", droppedFrames_.load()}, {"dropped_bytes", droppedBytes_.load()}}, EventType::Warning);
+}
+
+void EncodeRecorder::pushVideo(const AVFrame* f, double pts, AVRational frameRate) { push(f, true, pts, frameRate); }
+void EncodeRecorder::pushAudio(const AVFrame* f, double pts) { push(f, false, pts, AVRational{0, 1}); }
+
+static AVPixelFormat ffv1Format(AVPixelFormat in) {
+    // FFV1 encodes these natively; everything else goes through swscale to the closest one.
+    static const AVPixelFormat list[] = {AV_PIX_FMT_YUV420P,      AV_PIX_FMT_YUV422P,      AV_PIX_FMT_YUV444P,
+                                         AV_PIX_FMT_YUVA420P,     AV_PIX_FMT_YUVA422P,     AV_PIX_FMT_YUVA444P,
+                                         AV_PIX_FMT_YUV422P10LE,  AV_PIX_FMT_YUV422P16LE,  AV_PIX_FMT_YUV444P16LE,
+                                         AV_PIX_FMT_YUVA422P16LE, AV_PIX_FMT_YUVA444P16LE, AV_PIX_FMT_YUV420P16LE,
+                                         AV_PIX_FMT_BGR0,         AV_PIX_FMT_BGRA,         AV_PIX_FMT_NONE};
+    for (const AVPixelFormat* p = list; *p != AV_PIX_FMT_NONE; ++p)
+        if (*p == in) return in;
+    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(in);
+    const bool alpha = d && (d->flags & AV_PIX_FMT_FLAG_ALPHA);
+    const AVPixelFormat best = avcodec_find_best_pix_fmt_of_list(list, in, alpha ? 1 : 0, nullptr);
+    return best == AV_PIX_FMT_NONE ? AV_PIX_FMT_YUV422P : best;
+}
+
+bool EncodeRecorder::openOutput(const Item& first, std::string* error) {
+    const std::string ext = ext_.empty() ? ".mkv" : ext_;
+    const std::string path = recordingPartPath(opts_.directory, base_, ext, part_);
+    if (avformat_alloc_output_context2(&out_, nullptr, "matroska", path.c_str()) < 0 || !out_) {
+        if (error) *error = "cannot create muxer";
+        return false;
+    }
+    auto fail = [&](const std::string& e) {
+        if (error) *error = e;
+        closeOutput();
+        return false;
+    };
+    const AVFrame* vf = first.video ? first.frame : nullptr;
+    if (vf) {
+        const AVCodec* c = avcodec_find_encoder(AV_CODEC_ID_FFV1);
+        venc_ = avcodec_alloc_context3(c);
+        vW_ = vf->width;
+        vH_ = vf->height;
+        vInFmt_ = vf->format;
+        venc_->width = vW_;
+        venc_->height = vH_;
+        venc_->pix_fmt = ffv1Format((AVPixelFormat)vf->format);
+        venc_->time_base = AVRational{1, 90000};
+        if (first.rate.num > 0 && first.rate.den > 0) venc_->framerate = first.rate;
+        venc_->sample_aspect_ratio = vf->sample_aspect_ratio;
+        venc_->color_range = vf->color_range;
+        venc_->colorspace = vf->colorspace;
+        venc_->color_primaries = vf->color_primaries;
+        venc_->color_trc = vf->color_trc;
+        if (vf->flags & AV_FRAME_FLAG_INTERLACED)
+            venc_->field_order = (vf->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) ? AV_FIELD_TT : AV_FIELD_BB;
+        venc_->gop_size = 1;
+        venc_->thread_count = (int)std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+        venc_->thread_type = FF_THREAD_SLICE;
+        if (out_->oformat->flags & AVFMT_GLOBALHEADER) venc_->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        AVDictGuard o;
+        av_dict_set(&o.d, "level", "3", 0);  // v3: slices (threads) + CRCs
+        av_dict_set(&o.d, "slices", "16", 0);
+        av_dict_set(&o.d, "slicecrc", "1", 0);
+        const int r = avcodec_open2(venc_, c, &o.d);
+        if (r < 0) return fail("cannot open FFV1 encoder: " + avErr(r));
+        vst_ = avformat_new_stream(out_, nullptr);
+        avcodec_parameters_from_context(vst_->codecpar, venc_);
+        vst_->time_base = venc_->time_base;
+        if (venc_->framerate.num > 0) vst_->avg_frame_rate = venc_->framerate;
+        if (venc_->pix_fmt != (AVPixelFormat)vf->format) {
+            vconv_ = av_frame_alloc();
+            vconv_->format = venc_->pix_fmt;
+            vconv_->width = vW_;
+            vconv_->height = vH_;
+            if (av_frame_get_buffer(vconv_, 32) < 0) return fail("out of memory");
+        }
+    }
+    if (wantRate_ > 0 && wantChannels_ > 0) {
+        const AVCodec* c = avcodec_find_encoder(AV_CODEC_ID_PCM_F32LE);
+        aenc_ = avcodec_alloc_context3(c);
+        aenc_->sample_fmt = AV_SAMPLE_FMT_FLT;
+        aenc_->sample_rate = wantRate_;
+        av_channel_layout_default(&aenc_->ch_layout, wantChannels_);
+        aenc_->time_base = AVRational{1, wantRate_};
+        const int r = avcodec_open2(aenc_, c, nullptr);
+        if (r < 0) return fail("cannot open PCM encoder: " + avErr(r));
+        ast_ = avformat_new_stream(out_, nullptr);
+        avcodec_parameters_from_context(ast_->codecpar, aenc_);
+        ast_->time_base = aenc_->time_base;
+    }
+    if (!vst_ && !ast_) return fail("nothing to record");
+    av_dict_set(&out_->metadata, "encoder", "Strata Player", 0);
+    int r = avio_open(&out_->pb, path.c_str(), AVIO_FLAG_WRITE);
+    if (r < 0) return fail("cannot open " + path + ": " + avErr(r));
+    r = avformat_write_header(out_, nullptr);
+    if (r < 0) return fail("write header failed: " + avErr(r));
+    startPts_ = first.pts;
+    lastVPts_ = INT64_MIN;
+    nextASample_ = INT64_MIN;
+    ++partsOpened_;
+    std::lock_guard<std::mutex> lk(statusMutex_);
+    status_.currentFile = path;
+    status_.fileCount++;
+    return true;
+}
+
+bool EncodeRecorder::writePackets(AVCodecContext* enc, AVStream* st) {
+    AVPacket* pkt = av_packet_alloc();
+    bool ok = true;
+    for (;;) {
+        const int r = avcodec_receive_packet(enc, pkt);
+        if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
+        if (r < 0) {
+            ok = false;
+            break;
+        }
+        pkt->stream_index = st->index;
+        av_packet_rescale_ts(pkt, enc->time_base, st->time_base);
+        const int wr = av_interleaved_write_frame(out_, pkt);
+        av_packet_unref(pkt);
+        if (wr < 0) {
+            emit("recording write error: " + avErr(wr), {{"error", avErr(wr)}}, EventType::Warning);
+            ok = false;
+            break;
+        }
+    }
+    av_packet_free(&pkt);
+    return ok;
+}
+
+void EncodeRecorder::closeOutput() {
+    if (out_ && out_->pb) {
+        if (venc_ && vst_) {
+            avcodec_send_frame(venc_, nullptr);
+            writePackets(venc_, vst_);
+        }
+        if (aenc_ && ast_) {
+            avcodec_send_frame(aenc_, nullptr);
+            writePackets(aenc_, ast_);
+        }
+        av_write_trailer(out_);
+        const int64_t sz = avio_tell(out_->pb);
+        if (sz > 0) closedBytes_ += (uint64_t)sz;
+        avio_closep(&out_->pb);
+    }
+    if (out_) avformat_free_context(out_);
+    out_ = nullptr;
+    avcodec_free_context(&venc_);
+    avcodec_free_context(&aenc_);
+    av_frame_free(&vconv_);
+    sws_freeContext(sws_);
+    sws_ = nullptr;
+    vst_ = ast_ = nullptr;
+}
+
+bool EncodeRecorder::restartPart(const Item& it, const std::string& why) {
+    const std::string prev = status().currentFile;
+    closeOutput();
+    part_ = part_ > 0 ? part_ + 1 : 1;
+    std::string err;
+    const bool ok = openOutput(it, &err);
+    if (ok) emit("recording: " + why + " - continuing in " + status().currentFile, {{"action", "split"}, {"file", status().currentFile}, {"previous", prev}, {"reason", why}});
+    else emit("recording failed after " + why + ": " + err, {{"error", err}}, EventType::Error);
+    return ok;
+}
+
+void EncodeRecorder::encodeVideo(const Item& it) {
+    if (!venc_ || !vst_) return;
+    const AVFrame* src = it.frame;
+    AVFrame* in = it.frame;
+    if (vconv_) {
+        if (av_frame_make_writable(vconv_) < 0) return;
+        sws_ = sws_getCachedContext(sws_, src->width, src->height, (AVPixelFormat)src->format, vW_, vH_, venc_->pix_fmt, SWS_POINT, nullptr,
+                                    nullptr, nullptr);
+        if (!sws_) return;
+        sws_scale(sws_, src->data, src->linesize, 0, src->height, vconv_->data, vconv_->linesize);
+        av_frame_copy_props(vconv_, src);
+        in = vconv_;
+    }
+    int64_t pts = std::isnan(it.pts) || std::isnan(startPts_) ? lastVPts_ + 1 : (int64_t)std::llround((it.pts - startPts_) * 90000.0);
+    if (lastVPts_ != INT64_MIN && pts <= lastVPts_) pts = lastVPts_ + 1;
+    lastVPts_ = pts;
+    in->pts = pts;
+    in->pict_type = AV_PICTURE_TYPE_NONE;
+    if (avcodec_send_frame(venc_, in) < 0) return;
+    writePackets(venc_, vst_);
+}
+
+void EncodeRecorder::encodeAudio(const Item& it) {
+    if (!aenc_ || !ast_) return;
+    const AVFrame* f = it.frame;
+    const int ch = aenc_->ch_layout.nb_channels;
+    if (f->ch_layout.nb_channels != ch || f->sample_rate != aenc_->sample_rate || f->format != AV_SAMPLE_FMT_FLTP) return;
+    if (!std::isnan(startPts_) && !std::isnan(it.pts) && it.pts + (double)f->nb_samples / f->sample_rate <= startPts_) return; // before the first video frame
+    int64_t at = std::isnan(it.pts) || std::isnan(startPts_) ? nextASample_ : (int64_t)std::llround((it.pts - startPts_) * f->sample_rate);
+    // keep audio continuous unless it really jumped (> 20 ms)
+    if (nextASample_ != INT64_MIN && (at == INT64_MIN || std::llabs(at - nextASample_) < f->sample_rate / 50 || at < nextASample_)) at = nextASample_;
+    if (at == INT64_MIN) at = 0;
+    int skip = 0;
+    if (at < 0) { // starts before the video: trim the head
+        skip = (int)std::min<int64_t>(-at, f->nb_samples);
+        at = 0;
+    }
+    const int n = f->nb_samples - skip;
+    if (n <= 0) return;
+    AVFrame* o = av_frame_alloc();
+    o->format = AV_SAMPLE_FMT_FLT;
+    o->sample_rate = f->sample_rate;
+    o->nb_samples = n;
+    av_channel_layout_copy(&o->ch_layout, &aenc_->ch_layout);
+    if (av_frame_get_buffer(o, 0) < 0) {
+        av_frame_free(&o);
+        return;
+    }
+    float* dst = reinterpret_cast<float*>(o->data[0]);
+    for (int c = 0; c < ch; ++c) {
+        const float* s = reinterpret_cast<const float*>(f->extended_data[c]) + skip;
+        for (int i = 0; i < n; ++i) dst[(size_t)i * ch + c] = s[i];
+    }
+    o->pts = at;
+    nextASample_ = at + n;
+    if (avcodec_send_frame(aenc_, o) >= 0) writePackets(aenc_, ast_);
+    av_frame_free(&o);
+}
+
+void EncodeRecorder::writerLoop() {
+    // Before the first part: if no audio has been seen yet, hold the frames for up to 1 s after the
+    // first video frame so a source whose audio arrives a little later still gets one file with both.
+    std::deque<Item> hold;
+    double holdSince = 0;
+    for (;;) {
+        Item it;
+        bool got = false, stopping = false;
+        {
+            std::unique_lock<std::mutex> lk(qMutex_);
+            qCv_.wait_for(lk, std::chrono::milliseconds(100), [&] { return stopReq_ || !queue_.empty(); });
+            if (!queue_.empty()) {
+                it = queue_.front();
+                queue_.pop_front();
+                queueBytes_ -= it.bytes;
+                got = true;
+            } else if (stopReq_) {
+                stopping = true;
+            }
+        }
+        const bool holding = partsOpened_ == 0 && expectVideo_ && wantRate_ == 0;
+        if (holding && got) {
+            if (!it.video) wantRate_ = it.frame->sample_rate, wantChannels_ = it.frame->ch_layout.nb_channels;
+            if (it.video && holdSince == 0) holdSince = steadyNow();
+            hold.push_back(it);
+            got = false;
+        }
+        const bool release = !hold.empty() && (wantRate_ > 0 || stopping || (holdSince > 0 && steadyNow() - holdSince > 1.0));
+        if (release) {
+            while (!hold.empty()) {
+                Item h = hold.front();
+                hold.pop_front();
+                process(h);
+            }
+        }
+        if (got) process(it);
+        if (stopping && hold.empty()) break;
+    }
+    closeOutput();
+    std::lock_guard<std::mutex> lk(statusMutex_);
+    status_.bytesWritten = closedBytes_;
+}
+
+void EncodeRecorder::process(Item& it) {
+    {
+        const AVFrame* f = it.frame;
+        if (!it.video) {
+            // audio layout of the next part follows the source; a change mid-part starts a new part
+            const bool fmtChange = f->sample_rate != wantRate_ || f->ch_layout.nb_channels != wantChannels_;
+            wantRate_ = f->sample_rate;
+            wantChannels_ = f->ch_layout.nb_channels;
+            if (out_ && fmtChange && (!expectVideo_ || vst_)) {
+                // continue with the next video frame (or right here for audio-only sources)
+                if (!expectVideo_) restartPart(it, "audio format changed");
+                else {
+                    const std::string prev = status().currentFile;
+                    closeOutput();
+                    part_ = part_ > 0 ? part_ + 1 : 1;
+                    emit("recording: audio format changed - new part at the next video frame", {{"action", "split"}, {"previous", prev}, {"reason", "audio format change"}});
+                }
+            }
+        }
+        if (!out_) {
+            const bool canStart = it.video || !expectVideo_;
+            if (canStart) {
+                std::string err;
+                if (!openOutput(it, &err)) {
+                    emit("recording failed: " + err, {{"error", err}}, EventType::Error);
+                    av_frame_free(&it.frame);
+                    // don't retry on every frame: stop accepting input
+                    active_ = false;
+                    return;
+                }
+                if (partsOpened_ == 1) emit("recording started: " + status().currentFile, {{"action", "start"}, {"file", status().currentFile}, {"raw", false}, {"encode", true}});
+            }
+        } else if (it.video) {
+            const bool fmtChange = !venc_ || f->width != vW_ || f->height != vH_ || f->format != vInFmt_;
+            const bool jump = !std::isnan(lastPtsSeen_) && !std::isnan(it.pts) && (it.pts < lastPtsSeen_ - 1.0 || it.pts > lastPtsSeen_ + 10.0);
+            const bool split = opts_.splitBytes && out_->pb && (uint64_t)avio_tell(out_->pb) >= opts_.splitBytes;
+            if (fmtChange) restartPart(it, "video format changed");
+            else if (jump) restartPart(it, "timestamp discontinuity");
+            else if (split) {
+                const std::string prev = status().currentFile;
+                closeOutput();
+                ++part_;
+                std::string err;
+                if (openOutput(it, &err)) emit("recording split: " + status().currentFile, {{"action", "split"}, {"file", status().currentFile}, {"previous", prev}});
+                else emit("recording split failed: " + err, {{"error", err}}, EventType::Error);
+            }
+        }
+        if (out_) {
+            if (it.video) encodeVideo(it);
+            else encodeAudio(it);
+            if (it.video && !std::isnan(it.pts)) lastPtsSeen_ = it.pts;
+            if (out_ && out_->pb) {
+                std::lock_guard<std::mutex> lk(statusMutex_);
+                status_.bytesWritten = closedBytes_ + (uint64_t)std::max<int64_t>(0, avio_tell(out_->pb));
+            }
+        }
+        av_frame_free(&it.frame);
+    }
+}
+
+void EncodeRecorder::stop() {
+    const bool wasActive = active_.exchange(false);
+    if (!writer_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> qk(qMutex_);
+        stopReq_ = true;
+        qCv_.notify_all();
+    }
+    writer_.join();
+    {
+        std::lock_guard<std::mutex> qk(qMutex_);
+        for (auto& it : queue_) av_frame_free(&it.frame);
+        queue_.clear();
+        queueBytes_ = 0;
+    }
+    RecordingStatus st;
+    {
+        std::lock_guard<std::mutex> lk(statusMutex_);
+        status_.active = false;
+        status_.seconds = steadyNow() - startTime_;
+        st = status_;
+    }
+    (void)wasActive;
+    emit("recording stopped: " + st.currentFile,
+         {{"action", "stop"}, {"file", st.currentFile}, {"bytes", st.bytesWritten}, {"files", st.fileCount}, {"seconds", st.seconds},
+          {"dropped_frames", droppedFrames_.load()}});
+}
+
+RecordingStatus EncodeRecorder::status() const {
+    std::lock_guard<std::mutex> lk(statusMutex_);
+    RecordingStatus s = status_;
+    s.droppedBytes = droppedBytes_.load();
+    s.droppedPackets = droppedFrames_.load();
     if (s.active) s.seconds = steadyNow() - startTime_;
     return s;
 }

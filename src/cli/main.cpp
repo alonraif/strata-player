@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "NdiLib.h"
 #include "Player.h"
 extern "C" {
 #include <libavutil/log.h>
@@ -32,6 +33,8 @@ void usage() {
                  "  strata-cli --probe <url> [--json] [--timeout <sec>]\n"
                  "  strata-cli --record <url> --out <dir> --duration <sec> [--split-bytes N] [--no-preroll] [--file name]\n"
                  "  strata-cli --dump-events <url> [--duration <sec>] [--fast] [--no-video] [--no-audio]\n"
+                 "  strata-cli --ndi-list [--ndi-wait <sec>] [--ndi-extra-ips <ip,ip...>] [--json]\n"
+                 "             (prints <name>\\t<url address> per discovered NDI source; exit 3 if NDI is unavailable)\n"
                  "common: [--no-hwaccel] [--timeout <sec>] [--preroll <sec>] [--opt key=value]... [--verbose]\n";
 }
 
@@ -75,7 +78,8 @@ json metersToJson(const lp::MeterSnapshot& m) {
 
 json recordingToJson(const lp::RecordingStatus& r) {
     return json{{"active", r.active},       {"raw_mode", r.rawMode},           {"current_file", r.currentFile},
-                {"bytes_written", r.bytesWritten}, {"seconds", r.seconds}, {"file_count", r.fileCount}};
+                {"bytes_written", r.bytesWritten}, {"seconds", r.seconds}, {"file_count", r.fileCount},
+                {"dropped_packets", r.droppedPackets}, {"dropped_bytes", r.droppedBytes}};
 }
 
 class CliListener : public lp::IPlayerListener {
@@ -115,7 +119,8 @@ private:
 };
 
 struct Args {
-    std::string mode, url, outDir, fileName;
+    std::string mode, url, outDir, fileName, ndiExtraIps;
+    double ndiWait = 3;
     bool verbose = false;
     bool json = false, fast = false, noPreroll = false, hwaccel = true, video = true, audio = true;
     double duration = -1, timeout = 10, preroll = 60;
@@ -136,6 +141,31 @@ bool runUntilDone(lp::Player& p, CliListener& l, double duration, double openTim
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     return true;
+}
+
+int cmdNdiList(const Args& a) {
+    if (!lp::ndiAvailable()) {
+        std::cerr << "error: NDI unavailable: " << lp::ndiStatus() << "\n";
+        return 3;
+    }
+    lp::NdiDiscovery disc;
+    disc.setExtraIps(a.ndiExtraIps);
+    disc.start();
+    // Sources trickle in over mDNS: collect for the whole wait period (Ctrl-C stops early).
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!g_stop && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < a.ndiWait)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const std::vector<lp::NdiSourceInfo> list = disc.sources();
+    disc.stop();
+    if (a.json) {
+        json arr = json::array();
+        for (auto& s : list) arr.push_back({{"name", s.name}, {"url_address", s.urlAddress}, {"url", "ndi://" + s.name}});
+        std::cout << json{{"ndi_runtime", lp::ndiVersion()}, {"sources", arr}}.dump(2, ' ', false, json::error_handler_t::replace) << "\n";
+    } else {
+        for (auto& s : list) std::cout << s.name << "\t" << s.urlAddress << "\n";
+    }
+    std::cerr << list.size() << " NDI source(s) found\n";
+    return 0;
 }
 
 int cmdProbe(const Args& a) {
@@ -254,6 +284,9 @@ int main(int argc, char** argv) {
         else if (s == "--record") a.mode = "record", a.url = next();
         else if (s == "--dump-events") a.mode = "dump", a.url = next();
         else if (s == "--json") a.json = true;
+        else if (s == "--ndi-list") a.mode = "ndi-list";
+        else if (s == "--ndi-wait") a.ndiWait = std::atof(next().c_str());
+        else if (s == "--ndi-extra-ips") a.ndiExtraIps = next();
         else if (s == "--out") a.outDir = next();
         else if (s == "--file") a.fileName = next();
         else if (s == "--duration") a.duration = std::atof(next().c_str());
@@ -286,9 +319,11 @@ int main(int argc, char** argv) {
     av_log_set_level(a.verbose ? AV_LOG_INFO : AV_LOG_FATAL);
     if (a.mode == "version") {
         std::cout << "strata-cli " << LP_VERSION_STRING << "\n" << lp::ffmpegVersionInfo() << "\n";
+        std::cout << "NDI: " << (lp::ndiAvailable() ? lp::ndiStatus() : "unavailable (" + lp::ndiStatus() + ")") << "\n";
         return 0;
     }
     if (a.mode == "probe") return cmdProbe(a);
+    if (a.mode == "ndi-list") return cmdNdiList(a);
     if (a.mode == "record") return cmdRecord(a);
     if (a.mode == "dump") return cmdDumpEvents(a);
     usage();

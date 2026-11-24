@@ -2,6 +2,7 @@
 #include <sstream>
 #include "FFUtil.h"
 #include "MediaInfoBuilder.h"
+#include "NdiConvert.h"
 #include "Player.h"
 #include "SourceUrl.h"
 
@@ -32,12 +33,8 @@ struct ProbeInterrupt {
 
 bool probe(const std::string& url, MediaInfo& out, std::string* error, double timeoutSec) {
     const detail::SourceUrl src = detail::classifyUrl(url);
-    if (src.mode == detail::InputMode::Ndi) {
-#if !defined(LP_HAVE_NDI)
-        if (error) *error = "NDI support not built (NDI SDK missing)";
-        return false;
-#endif
-    }
+    if (src.mode == detail::InputMode::Ndi)
+        return detail::probeNdi(redactUrl(url), detail::ndiSourceNameFromUrlPart(src.host), out, error, timeoutSec);
     avformat_network_init();
     ProbeInterrupt intr;
     intr.deadline = detail::steadyNow() + (timeoutSec > 0 ? timeoutSec : 10.0);

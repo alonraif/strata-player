@@ -1,5 +1,6 @@
 #pragma once
-// Raw byte-exact TS recorder (with pre-roll ring buffer) and remux-copy recorder. Private to lpcore.
+// Raw byte-exact TS recorder (with pre-roll ring buffer), remux-copy recorder and encode recorder
+// (uncompressed sources such as NDI: FFV1 + PCM in Matroska). Private to lpcore.
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -147,6 +148,84 @@ private:
     bool waitKey_ = false;            // after a timestamp discontinuity: drop until the next keyframe
     std::vector<int64_t> lastDts_;    // per output stream, output time base
     bool restartPart(const std::string& why); // close the current part, continue in a new one
+
+    mutable std::mutex statusMutex_;
+    RecordingStatus status_;
+    double startTime_ = 0;
+    EventSink sink_;
+    std::function<double()> wallclock_;
+};
+
+
+// Encodes decoded frames (sources without a compressed stream, e.g. NDI) into Matroska: FFV1 video
+// (lossless, built into FFmpeg) + PCM float audio. Frames are queued (bounded) and encoded on a
+// writer thread; when the backlog is full whole frames are dropped and reported.
+class EncodeRecorder {
+public:
+    EncodeRecorder();
+    ~EncodeRecorder();
+    void setEventSink(EventSink sink, std::function<double()> wallclock);
+    // expectVideo: wait for the first video frame before writing (audio before it is dropped).
+    // audioRate/audioChannels: audio stream to include (0 = none; audio appearing later or a format
+    // change starts a new part).
+    bool start(const RecordOptions& opts, const std::string& autoBase, bool expectVideo, int audioRate, int audioChannels,
+               std::string* error);
+    // Any thread. pts in seconds; the frame is referenced, not copied.
+    void pushVideo(const AVFrame* f, double pts, AVRational frameRate);
+    void pushAudio(const AVFrame* f, double pts); // AV_SAMPLE_FMT_FLTP
+    void stop();
+    RecordingStatus status() const;
+    bool active() const { return active_.load(); }
+
+private:
+    struct Item {
+        AVFrame* frame = nullptr;
+        bool video = false;
+        double pts = NAN;
+        AVRational rate{0, 1};
+        size_t bytes = 0;
+    };
+    void writerLoop();
+    void process(Item& it);
+    void push(const AVFrame* f, bool video, double pts, AVRational rate);
+    bool openOutput(const Item& first, std::string* error);
+    void closeOutput();
+    bool restartPart(const Item& it, const std::string& why);
+    void encodeVideo(const Item& it);
+    void encodeAudio(const Item& it);
+    bool writePackets(AVCodecContext* enc, AVStream* st);
+    void emit(const std::string& title, const nlohmann::json& data, EventType type = EventType::Recording);
+
+    std::atomic<bool> active_{false};
+    std::mutex qMutex_;
+    std::condition_variable qCv_;
+    std::deque<Item> queue_;
+    size_t queueBytes_ = 0;
+    bool stopReq_ = false;
+    std::thread writer_;
+    std::atomic<uint64_t> droppedFrames_{0}, droppedBytes_{0};
+    double lastDropWarn_ = 0;
+
+    // writer-thread state
+    RecordOptions opts_;
+    std::string base_, ext_;
+    bool expectVideo_ = true;
+    int wantRate_ = 0, wantChannels_ = 0;   // audio stream of the next part
+    AVFormatContext* out_ = nullptr;
+    AVCodecContext* venc_ = nullptr;
+    AVCodecContext* aenc_ = nullptr;
+    AVStream* vst_ = nullptr;
+    AVStream* ast_ = nullptr;
+    SwsContext* sws_ = nullptr;
+    AVFrame* vconv_ = nullptr;
+    int vW_ = 0, vH_ = 0, vInFmt_ = -1;
+    double startPts_ = NAN;
+    int64_t lastVPts_ = INT64_MIN;
+    int64_t nextASample_ = INT64_MIN;
+    double lastPtsSeen_ = NAN;
+    int part_ = 0;
+    int partsOpened_ = 0;
+    uint64_t closedBytes_ = 0;
 
     mutable std::mutex statusMutex_;
     RecordingStatus status_;

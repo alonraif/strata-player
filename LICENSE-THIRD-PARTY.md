@@ -24,9 +24,9 @@ build must be offered under the GPL.
 | JetBrains Mono NL (Regular, Medium; embedded) | 2.304 | SIL Open Font License 1.1 (resources/fonts/OFL-JetBrainsMono.txt) | https://github.com/JetBrains/JetBrainsMono |
 | Lucide icons (subset of SVGs; embedded) | lucide-static 1.77.0 | ISC (resources/icons/LICENSE-lucide.txt) | https://lucide.dev |
 | GoogleTest (tests only, not shipped) | - | BSD 3-Clause | https://github.com/google/googletest |
-| NDI SDK / runtime (optional, not shipped) | 6 | Proprietary (NDI) - user installs the NDI Runtime from https://ndi.video | - |
+| NDI SDK headers (build time, optional) / NDI Runtime (loaded at run time, not shipped) | 6.x (built against 6.4) | NDI SDK License Agreement (headers: MIT per file) - user installs the NDI Runtime from https://ndi.video/tools/ | https://ndi.video |
 
-NDI(R) is a registered trademark of Vizrt NDI AB.
+NDI® is a registered trademark of Vizrt NDI AB.
 
 ## Qt (LGPL v3)
 
@@ -42,6 +42,20 @@ package metadata (Ubuntu DEB uses Ubuntu's FFmpeg packages). Source:
 https://ffmpeg.org/releases/ and https://launchpad.net/ubuntu/+source/ffmpeg.
 
 The full GPL v3 text is available at https://www.gnu.org/licenses/gpl-3.0.txt.
+
+## NDI® (optional)
+
+NDI® is a registered trademark of Vizrt NDI AB. Strata Player can receive NDI
+sources when it is built with the NDI SDK headers (`-DLP_NDI_SDK_DIR=...`) and
+the NDI Runtime is installed on the computer. The NDI library is never linked
+or bundled: it is loaded at run time from the NDI Runtime install
+(`NDI_RUNTIME_DIR_V6` / `NDI_RUNTIME_DIR_V5`, or the platform default
+location). Use of NDI is subject to the NDI SDK License Agreement
+(http://ndi.link/ndisdk_license, also `NDI SDK License Agreement.pdf` in the
+SDK); the SDK header files used at build time carry their own MIT notice
+(Copyright Vizrt NDI AB). The NDI Runtime's own third-party notices are in
+`libndi_licenses.txt` of the SDK / Runtime install; if a package ever bundles
+the NDI library, that file must ship with it. More: https://ndi.video.
 
 ## Fonts and icons (embedded via Qt resources)
 

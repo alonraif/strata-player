@@ -13,6 +13,8 @@
 #include "FFUtil.h"
 #include "HwAccel.h"
 #include "MediaInfoBuilder.h"
+#include "NdiConvert.h"
+#include "NdiLib.h"
 #include "Queues.h"
 #include "Recorder.h"
 #include "RtpUtil.h"
@@ -147,7 +149,19 @@ struct Player::Impl {
     TsAnalyzer ts;
     RawRecorder raw;
     RemuxRecorder remux;
+    EncodeRecorder enc;   // NDI (no compressed stream): FFV1 + PCM
     AudioMeter meter;
+
+    // NDI input (InputMode::Ndi): receiver + capture threads in place of avformat
+    bool ndiMode = false;
+    void* ndiRecv = nullptr;                    // NDIlib_recv_instance_t
+    std::string ndiName;
+    std::atomic<bool> ndiFirstData{false};
+    std::atomic<bool> ndiStop{false};           // open failed: capture threads exit
+    std::atomic<int64_t> ndiBase{INT64_MIN};    // first NDI timestamp (100 ns): pts origin
+    std::mutex ndiDescMutex;
+    NdiVideoDesc ndiV;
+    NdiAudioDesc ndiA;
 
     std::thread inputThread, videoThread, audioThread, presentThread;
     PacketQueue videoQ, audioQ;
@@ -256,6 +270,7 @@ struct Player::Impl {
         auto wc = [this] { return wallclock(); };
         raw.setEventSink(sink, wc);
         remux.setEventSink(sink, wc);
+        enc.setEventSink(sink, wc);
     }
 
     double wallclock() const { return openTime > 0 ? steadyNow() - openTime : 0; }
@@ -1136,8 +1151,8 @@ struct Player::Impl {
         vf->pts = tsToSec(frame->best_effort_timestamp, vd.tb);
         vf->width = srcFrame->width;
         vf->height = srcFrame->height;
-        vf->codedWidth = vd.ctx->coded_width;
-        vf->codedHeight = vd.ctx->coded_height;
+        vf->codedWidth = vd.ctx ? vd.ctx->coded_width : srcFrame->width; // no codec context: NDI
+        vf->codedHeight = vd.ctx ? vd.ctx->coded_height : srcFrame->height;
         {
             AVRational sar = frame->sample_aspect_ratio.num > 0 && frame->sample_aspect_ratio.den > 0 ? frame->sample_aspect_ratio : vd.sar;
             vf->sar = sar.num > 0 && sar.den > 0 ? av_q2d(sar) : 1.0;
@@ -1148,7 +1163,7 @@ struct Player::Impl {
         vf->topFieldFirst = (frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0;
         vf->packetSize = (int64_t)(intptr_t)frame->opaque;
         vf->hwDecoded = hwFrame;
-        const char* pfn = av_get_pix_fmt_name(hwFrame ? vd.ctx->sw_pix_fmt : (AVPixelFormat)frame->format);
+        const char* pfn = av_get_pix_fmt_name(hwFrame && vd.ctx ? vd.ctx->sw_pix_fmt : (AVPixelFormat)frame->format);
         vf->pixFmt = pfn ? pfn : "";
 
         // --- ancillary
@@ -1696,6 +1711,280 @@ struct Player::Impl {
         }
     }
 
+
+    // ------------------------------------------------------------ NDI input
+    // The input thread owns the receiver and watches for stalls / metadata; video and audio are
+    // captured on the video and audio threads (NDIlib_recv_capture_v3 is safe to call concurrently
+    // per frame type), converted to AVFrames and fed to the same processVideoFrame /
+    // handleAudioFrame path decoded frames take.
+    double ndiPts(int64_t t) {
+        if (t == INT64_MIN) return NAN;
+        int64_t b = ndiBase.load();
+        if (b == INT64_MIN) {
+            ndiBase.compare_exchange_strong(b, t);
+            b = ndiBase.load();
+        }
+        return (double)(t - b) / 1e7;
+    }
+
+    void refreshNdiInfo(bool notify, bool changed) {
+        NdiVideoDesc v;
+        NdiAudioDesc a;
+        {
+            std::lock_guard<std::mutex> lk(ndiDescMutex);
+            v = ndiV;
+            a = ndiA;
+        }
+        std::string addr;
+        if (NdiDiscovery::shared().running())
+            for (const auto& s : NdiDiscovery::shared().sources())
+                if (s.name == ndiName) addr = s.urlAddress;
+        MediaInfo mi = buildNdiMediaInfo(redactUrl(src.url), ndiName, addr, v, a);
+        {
+            std::lock_guard<std::mutex> lk(infoMutex);
+            for (auto& s : mi.streams)
+                for (auto& o : info.streams)
+                    if (o.index == s.index && s.timecode.empty() && !o.timecode.empty() && o.mediaType == s.mediaType) s.timecode = o.timecode;
+            info = mi;
+        }
+        if (changed) emitSimple(EventType::StreamChange, "stream parameters changed", NAN, {{"streams", (int)mi.streams.size()}});
+        if (notify && listener) listener->onInfo(mi);
+    }
+
+    void ndiInputLoop() {
+#if defined(LP_HAVE_NDI)
+        setState(PlayerState::Opening);
+        opening = true;
+        const double timeout = opts.openTimeoutSec > 0 ? opts.openTimeoutSec : 10.0;
+        openDeadline = steadyNow() + timeout;
+        const NDIlib_v6* api = ndiApi();
+        ndiName = ndiSourceNameFromUrlPart(src.host);
+        std::string err;
+        if (!api) err = ndiStatus();
+        else if (ndiName.empty()) err = "no NDI source name (expected ndi://MACHINE (Source))";
+        NDIlib_recv_instance_t recv = err.empty() ? ndiCreateReceiver(ndiName, true, &err) : nullptr;
+        if (!recv) {
+            opening = false;
+            if (!abortReq) {
+                emitSimple(EventType::Error, err);
+                setState(PlayerState::Error, err);
+            }
+            return;
+        }
+        ndiRecv = recv;
+        live = true;
+        durationSec = NAN;
+        refreshNdiInfo(false, false);
+        videoActive = opts.decodeVideo;
+        videoThread = std::thread([this] { ndiVideoLoop(); });
+        if (opts.decodeVideo) presentThread = std::thread([this] { presentLoop(); });
+        audioThread = std::thread([this] { ndiAudioLoop(); });
+
+        while (!abortReq && !ndiFirstData.load() && steadyNow() < openDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (abortReq) {
+            opening = false;
+            return;
+        }
+        if (!ndiFirstData.load()) {
+            opening = false;
+            ndiStop = true;
+            err = "cannot open " + redactUrl(src.url) + ": NDI source not found or not sending (timeout after " + std::to_string((int)std::ceil(timeout)) +
+                  " s)";
+            emitSimple(EventType::Error, err);
+            setState(PlayerState::Error, err);
+            return;
+        }
+        // let a first audio frame arrive so the initial MediaInfo has both streams
+        const double settle = steadyNow() + 0.3;
+        while (!abortReq && steadyNow() < settle) {
+            {
+                std::lock_guard<std::mutex> lk(ndiDescMutex);
+                if (ndiV.valid && ndiA.valid) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        opening = false;
+        infoDirty = false;
+        refreshNdiInfo(true, false);
+        {
+            std::lock_guard<std::mutex> lk(infoMutex);
+            emitSimple(EventType::Info, "NDI connected: " + ndiName, NAN,
+                       {{"source", ndiName}, {"url_address", info.container.metadata.count("ndi_url_address") ? info.container.metadata["ndi_url_address"] : ""}});
+        }
+        setState(paused ? PlayerState::Paused : PlayerState::Playing);
+        lastDataTime = steadyNow();
+
+        std::string lastMeta;
+        double lastMetaTime = 0;
+        int64_t lastDropped = 0;
+        double lastPerf = steadyNow();
+        while (!abortReq) {
+            NDIlib_metadata_frame_t md;
+            const NDIlib_frame_type_e t = api->recv_capture_v3(recv, nullptr, nullptr, &md, 50);
+            if (t == NDIlib_frame_type_metadata) {
+                std::string xml = md.p_data ? std::string(md.p_data, md.length > 0 ? strnlen(md.p_data, (size_t)md.length) : strlen(md.p_data)) : std::string();
+                api->recv_free_metadata(recv, &md);
+                const double now = steadyNow();
+                if (!xml.empty() && (xml != lastMeta || now - lastMetaTime > 30.0)) { // senders repeat the same XML
+                    lastMeta = xml;
+                    lastMetaTime = now;
+                    const bool cut = xml.size() > 2000;
+                    if (cut) xml.resize(2000);
+                    std::string head = xml.substr(0, 80);
+                    for (char& c : head)
+                        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                    emitSimple(EventType::Info, "NDI metadata: " + head + (xml.size() > 80 ? "..." : ""), NAN, {{"xml", xml}, {"truncated", cut}});
+                }
+            } else if (t == NDIlib_frame_type_error) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            const double now = steadyNow();
+            if (state.load() == PlayerState::Playing && lastDataTime.load() > 0 && now - lastDataTime.load() > 2.0) {
+                setState(PlayerState::Buffering, "no data received");
+                if (!inputLost.exchange(true)) emitSimple(EventType::Warning, "input lost, reconnecting", NAN, {{"reason", "no NDI frames for 2 s"}});
+            }
+            if (infoDirty.exchange(false)) refreshNdiInfo(true, true);
+            if (now - lastPerf > 1.0) {
+                lastPerf = now;
+                NDIlib_recv_performance_t total, dropped;
+                api->recv_get_performance(recv, &total, &dropped);
+                if (dropped.video_frames > lastDropped) {
+                    std::lock_guard<std::mutex> lk(statsMutex);
+                    st.videoFramesDropped += (uint64_t)(dropped.video_frames - lastDropped);
+                }
+                lastDropped = std::max(lastDropped, dropped.video_frames);
+            }
+        }
+#endif
+    }
+
+    void ndiVideoLoop() {
+#if defined(LP_HAVE_NDI)
+        const NDIlib_v6* api = ndiApi();
+        auto recv = static_cast<NDIlib_recv_instance_t>(ndiRecv);
+        VideoDecoder vd;
+        vd.tb = AVRational{1, 10000000};
+        vd.streamIndex = 0;
+        AVFrame* pending = nullptr;
+        std::string lastErr;
+        while (!abortReq && !ndiStop) {
+            NDIlib_video_frame_v2_t v;
+            const NDIlib_frame_type_e t = api->recv_capture_v3(recv, &v, nullptr, nullptr, 100);
+            if (t == NDIlib_frame_type_error) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
+            }
+            if (t != NDIlib_frame_type_video) continue;
+            const int64_t when = ndiFrameTime(v.timestamp, v.timecode);
+            const int64_t tc = v.timecode;
+            const size_t bytes = (size_t)std::max(0, v.line_stride_in_bytes) * (size_t)std::max(0, v.yres);
+            NdiVideoDesc desc;
+            std::string err;
+            AVFrame* f = ndiVideoToAVFrame(v, pending, desc, &err);
+            api->recv_free_video_v2(recv, &v);
+            noteBytes(bytes);
+            ndiFirstData = true;
+            if (!err.empty() && err != lastErr) emitSimple(EventType::Warning, err);
+            lastErr = err;
+            if (desc.valid) {
+                std::lock_guard<std::mutex> lk(ndiDescMutex);
+                if (desc != ndiV) ndiV = desc, infoDirty = true;
+            }
+            if (!f) continue; // first field of a pair, or unsupported
+            const AVRational fr{desc.frN, desc.frD};
+            if (fr.num > 0 && fr.den > 0 && av_cmp_q(fr, vd.frameRate) != 0) {
+                vd.frameRate = fr;
+                vd.tc.configure(fr, "", NAN);
+            }
+            const double pts = ndiPts(when);
+            f->pts = f->best_effort_timestamp = std::isnan(pts) ? AV_NOPTS_VALUE : std::llround(pts * 1e7);
+            attachNdiTimecode(f, tc, desc.frN, desc.frD);
+            f->opaque = (void*)(intptr_t)bytes;
+            if (listener) {
+                PacketStat ps;
+                ps.streamIndex = 0;
+                ps.mediaType = 'v';
+                ps.pts = ps.dts = pts;
+                ps.wallclock = wallclock();
+                ps.size = (int)std::min<size_t>(bytes, INT32_MAX);
+                ps.keyframe = true;
+                listener->onPacket(ps);
+            }
+            if (enc.active()) enc.pushVideo(f, pts, fr);
+            // live pause: keep draining the receiver, show the live picture again on resume
+            if (opts.decodeVideo && !paused.load() && !ndiStop) {
+                std::vector<std::shared_ptr<VideoFrame>> ready;
+                processVideoFrame(vd, f, ready);
+                {
+                    std::lock_guard<std::mutex> lk(statsMutex);
+                    st.videoFramesDecoded++;
+                }
+                deliverFrames(vd, ready, serial.load());
+            }
+            av_frame_free(&f);
+        }
+        av_frame_free(&pending);
+#endif
+    }
+
+    void ndiAudioLoop() {
+#if defined(LP_HAVE_NDI)
+        const NDIlib_v6* api = ndiApi();
+        auto recv = static_cast<NDIlib_recv_instance_t>(ndiRecv);
+        AudioDecoder ad;
+        ad.tb = AVRational{1, 10000000};
+        std::string lastErr;
+        while (!abortReq && !ndiStop) {
+            NDIlib_audio_frame_v3_t a;
+            const NDIlib_frame_type_e t = api->recv_capture_v3(recv, nullptr, &a, nullptr, 100);
+            if (t == NDIlib_frame_type_error) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
+            }
+            if (t != NDIlib_frame_type_audio) continue;
+            const int64_t when = ndiFrameTime(a.timestamp, a.timecode);
+            const size_t bytes = (size_t)std::max(0, a.no_samples) * (size_t)std::max(0, a.no_channels) * sizeof(float);
+            std::string err;
+            AVFrame* f = ndiAudioToAVFrame(a, &err);
+            NdiAudioDesc desc;
+            desc.valid = a.sample_rate > 0 && a.no_channels > 0;
+            desc.sampleRate = a.sample_rate;
+            desc.channels = a.no_channels;
+            api->recv_free_audio_v3(recv, &a);
+            noteBytes(bytes);
+            ndiFirstData = true;
+            if (!err.empty() && err != lastErr) emitSimple(EventType::Warning, err);
+            lastErr = err;
+            if (desc.valid) {
+                std::lock_guard<std::mutex> lk(ndiDescMutex);
+                if (desc != ndiA) ndiA = desc, infoDirty = true;
+            }
+            if (!f) continue;
+            const double pts = ndiPts(when);
+            f->pts = f->best_effort_timestamp = std::isnan(pts) ? AV_NOPTS_VALUE : std::llround(pts * 1e7);
+            if (listener) {
+                PacketStat ps;
+                {
+                    std::lock_guard<std::mutex> lk(ndiDescMutex);
+                    ps.streamIndex = ndiV.valid ? 1 : 0;
+                }
+                ps.mediaType = 'a';
+                ps.pts = ps.dts = pts;
+                ps.wallclock = wallclock();
+                ps.size = (int)std::min<size_t>(bytes, INT32_MAX);
+                ps.keyframe = true;
+                listener->onPacket(ps);
+            }
+            if (enc.active()) enc.pushAudio(f, pts);
+            if (opts.decodeAudio && !paused.load() && !ndiStop) {
+                audioActive = true;
+                handleAudioFrame(ad, f, serial.load()); // resampler follows rate / layout changes
+            }
+            av_frame_free(&f);
+        }
+#endif
+    }
+
     // ------------------------------------------------------------ lifecycle
     void resetForOpen() {
         abortReq = false;
@@ -1714,6 +2003,14 @@ struct Player::Impl {
         videoDone = audioDone = false;
         inputEof = false;
         inputLost = false;
+        ndiFirstData = false;
+        ndiStop = false;
+        ndiBase = INT64_MIN;
+        {
+            std::lock_guard<std::mutex> lk(ndiDescMutex);
+            ndiV = NdiVideoDesc{};
+            ndiA = NdiAudioDesc{};
+        }
         live = src.live;
         durationSec = NAN;
         videoIdx = audioIdx = -1;
@@ -1764,8 +2061,15 @@ struct Player::Impl {
         if (audioThread.joinable()) audioThread.join();
         raw.stop();
         remux.stop();
+        enc.stop();
         if (audioOut) audioOut->close();
         closeInput();
+#if defined(LP_HAVE_NDI)
+        if (ndiRecv) {
+            ndiApi()->recv_destroy(static_cast<NDIlib_recv_instance_t>(ndiRecv)); // after the capture threads joined
+            ndiRecv = nullptr;
+        }
+#endif
         videoQ.clear();
         audioQ.clear();
         frameQ.clear();
@@ -1785,13 +2089,10 @@ bool Player::open(const OpenOptions& opts) {
     d->opts = opts;
     d->src = classifyUrl(opts.url);
     d->resetForOpen();
-    if (d->src.mode == InputMode::Ndi) {
-#if defined(LP_HAVE_NDI)
-        // TODO(M4): NdiSource seam - NDI receive is not implemented yet.
-        const std::string m = "NDI input not implemented yet";
-#else
-        const std::string m = "NDI support not built (NDI SDK missing)";
-#endif
+    d->ndiMode = d->src.mode == InputMode::Ndi;
+    if (d->ndiMode && !ndiAvailable()) {
+        const std::string m = ndiBuiltIn() ? ndiStatus() : std::string("NDI support not built (NDI SDK missing)");
+        d->emitSimple(EventType::Error, m);
         d->setState(PlayerState::Error, m);
         return false;
     }
@@ -1810,7 +2111,10 @@ bool Player::open(const OpenOptions& opts) {
     d->raw.setPreroll(d->teeMode && (opts.realtime || d->src.live) ? opts.prerollSeconds : 0);
     avformat_network_init();
     d->running = true;
-    d->inputThread = std::thread([this] { d->inputLoop(); });
+    d->inputThread = std::thread([this] {
+        if (d->ndiMode) d->ndiInputLoop();
+        else d->inputLoop();
+    });
     return true;
 }
 
@@ -1833,6 +2137,15 @@ void Player::setPaused(bool p) {
             d->seekTarget = std::max(0.0, t - d->containerStartSec.load() - d->exactBackoff.load());
             d->seekReq = true;
         }
+    }
+    if (!p && d->ndiMode && d->paused.load()) {
+        // live NDI resume: frames received while paused were dropped, so restart presentation
+        // from the live edge instead of from the pause point
+        d->frameQ.clear();
+        if (d->audioOut) d->audioOut->flush();
+        std::lock_guard<std::mutex> lk(d->clockMutex);
+        d->sys = SysClock{};
+        d->audioWrittenPts = NAN;
     }
     d->paused = p;
     if (d->audioOut) d->audioOut->setPaused(p);
@@ -1929,6 +2242,15 @@ bool Player::startRecording(const RecordOptions& opts, std::string* error) {
         if (error) *error = "player is not open";
         return false;
     }
+    if (d->ndiMode) {
+        NdiAudioDesc a;
+        {
+            std::lock_guard<std::mutex> lk(d->ndiDescMutex);
+            a = d->ndiA;
+        }
+        const std::string base = autoRecordingBaseName("ndi", ndiSourceNameFromUrlPart(d->src.host));
+        return d->enc.start(opts, base, true, a.valid ? a.sampleRate : 0, a.valid ? a.channels : 0, error);
+    }
     const std::string base = autoRecordingBaseName(d->src.scheme, d->src.host);
     if (d->teeMode) return d->raw.start(opts, base, error);
     return d->remux.start(opts, base, error);
@@ -1937,9 +2259,11 @@ bool Player::startRecording(const RecordOptions& opts, std::string* error) {
 void Player::stopRecording() {
     d->raw.stop();
     d->remux.stop();
+    d->enc.stop();
 }
 
 RecordingStatus Player::recordingStatus() const {
+    if (d->ndiMode) return d->enc.status();
     if (d->teeMode) return d->raw.status();
     return d->remux.status();
 }

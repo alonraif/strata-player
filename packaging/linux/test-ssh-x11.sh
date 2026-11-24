@@ -47,7 +47,7 @@ docker exec "$CLI" bash -c '
   set -e
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq xvfb openssh-client x11-apps imagemagick ffmpeg >/dev/null
+  apt-get install -y -qq xvfb openssh-client x11-apps x11-utils imagemagick ffmpeg >/dev/null
   ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519
   ffmpeg -loglevel error -f lavfi -i testsrc=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 -t 30 \
          -c:v libx264 -pix_fmt yuv420p -c:a aac -f mpegts /tmp/sample.ts

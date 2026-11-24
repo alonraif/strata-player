@@ -11,7 +11,12 @@
 #include "NdiLib.h"
 #include "Player.h"
 #if defined(LP_HAVE_NDI)
+#ifdef _WIN32
+#include <process.h>
+#define getpid _getpid
+#else
 #include <unistd.h>
+#endif
 #include "NdiTestSender.h"
 #endif
 

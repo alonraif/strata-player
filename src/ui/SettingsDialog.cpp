@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "core/NdiLib.h"
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -27,6 +28,13 @@
 bool SettingsDialog::hwaccel() { return QSettings().value("settings/hwaccel", true).toBool(); }
 void SettingsDialog::setHwaccel(bool on) { QSettings().setValue("settings/hwaccel", on); }
 double SettingsDialog::prerollSeconds() { return QSettings().value("settings/preroll", 60.0).toDouble(); }
+bool SettingsDialog::startNdiDiscovery() {
+    if (!lp::ndiAvailable()) return false;
+    auto& d = lp::NdiDiscovery::shared();
+    d.setExtraIps(ndiExtraIps().toStdString());
+    return d.start();
+}
+QString SettingsDialog::ndiExtraIps() { return QSettings().value("settings/ndiExtraIps").toString().trimmed(); }
 double SettingsDialog::openTimeout() { return QSettings().value("settings/openTimeout", 10.0).toDouble(); }
 int SettingsDialog::remoteMaxFps() { return std::clamp(QSettings().value("settings/remoteMaxFps", 15).toInt(), 1, 60); }
 bool SettingsDialog::smoothScaling() { return QSettings().value("settings/smooth", true).toBool(); }
@@ -263,6 +271,23 @@ QWidget* SettingsDialog::buildPage(int pageIdx) {
         connect(to, &QDoubleSpinBox::valueChanged, this, [this, n](double v) {
             if (m_loading) return;
             QSettings().setValue("settings/openTimeout", v);
+            emit n->changed();
+        });
+        auto* ndi = new QLineEdit;
+        ndi->setPlaceholderText(tr("e.g. 10.0.0.5, 192.168.20.12"));
+        ndi->setMinimumWidth(240);
+        ndi->setAccessibleName(tr("NDI extra IPs"));
+        group->addRow(tr("NDI extra IPs / discovery"),
+                      lp::ndiAvailable() ? tr("Comma separated addresses of machines (or an NDI Discovery Server) to ask for NDI sources outside this subnet, where mDNS can't reach.")
+                                         : tr("NDI unavailable: %1").arg(QString::fromStdString(lp::ndiStatus())),
+                      ndi, tr("NDI extra IPs"));
+        addReload([ndi] { QSignalBlocker b(ndi); ndi->setText(ndiExtraIps()); });
+        connect(ndi, &QLineEdit::editingFinished, this, [this, n, ndi] {
+            if (m_loading) return;
+            const QString v = ndi->text().trimmed();
+            if (v == ndiExtraIps()) return;
+            QSettings().setValue("settings/ndiExtraIps", v);
+            lp::NdiDiscovery::shared().setExtraIps(v.toStdString()); // recreates the finder if it runs
             emit n->changed();
         });
         break;

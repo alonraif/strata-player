@@ -8,13 +8,16 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QScreen>
 #include <QStyledItemDelegate>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
+#include "SettingsDialog.h"
 #include "SourcePill.h"
+#include "core/NdiLib.h"
 #include "theme/Icons.h"
 #include "theme/Theme.h"
 
@@ -23,9 +26,10 @@ constexpr int kShadow = 16;        // transparent margin for the drop shadow
 constexpr int kPanelW = 560;       // panel width (clamped to the screen)
 constexpr int kRowH = 44;
 constexpr int kMaxRows = 6;
+constexpr int kMaxNdiRows = 4;
 constexpr int kPad = Theme::s4;
 
-enum Roles { RoleUrl = Qt::UserRole + 1, RoleName, RoleDetail, RoleFile, RoleCurrent, RoleSearch };
+enum Roles { RoleUrl = Qt::UserRole + 1, RoleName, RoleDetail, RoleFile, RoleCurrent, RoleSearch, RoleIcon };
 
 QString detailFor(const QString& url) {
     if (SourcePill::protocol(url) == QLatin1String("FILE")) {
@@ -59,7 +63,8 @@ public:
         const qreal dpr = p->device() ? p->device()->devicePixelRatioF() : 1.0;
         const int ix = row.left() + Theme::s2;
         p->drawPixmap(QPoint(ix, row.center().y() - Theme::iconSm / 2),
-                      Icons::pixmap(file ? QStringLiteral("file-video") : QStringLiteral("radio"), Theme::iconSm,
+                      Icons::pixmap(!i.data(RoleIcon).toString().isEmpty() ? i.data(RoleIcon).toString()
+                                    : file ? QStringLiteral("file-video") : QStringLiteral("radio"), Theme::iconSm,
                                     current ? t.accentFg : t.fgMuted, dpr));
         int right = row.right() - Theme::s2;
         if (current) {
@@ -175,6 +180,33 @@ SourcePopover::SourcePopover(QWidget* parent) : QWidget(parent, Qt::Popup | Qt::
     m_noMatch->hide();
     outer->addWidget(m_noMatch);
 
+    // NDI sources on the network (only with a loaded NDI runtime)
+    m_ndiHeader = new QLabel(tr("NDI SOURCES ON THE NETWORK"));
+    m_ndiHeader->setFont(hf);
+    m_ndiHeader->setProperty("role", "dim");
+    m_ndiList = new QListWidget;
+    m_ndiList->setFrameShape(QFrame::NoFrame);
+    m_ndiList->setStyleSheet(m_list->styleSheet());
+    m_ndiList->setItemDelegate(new RowDelegate(m_ndiList));
+    m_ndiList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_ndiList->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    m_ndiList->setFocusPolicy(Qt::NoFocus);
+    m_ndiList->setMouseTracking(true);
+    m_ndiList->setAttribute(Qt::WA_Hover);
+    m_ndiList->setCursor(Qt::PointingHandCursor);
+    m_ndiList->setAccessibleName(tr("NDI sources on the network"));
+    m_ndiEmpty = new QLabel;
+    m_ndiEmpty->setProperty("role", "muted");
+    m_ndiEmpty->setWordWrap(true);
+    outer->addSpacing(Theme::s1);
+    outer->addWidget(m_ndiHeader);
+    outer->addWidget(m_ndiList);
+    outer->addWidget(m_ndiEmpty);
+    m_ndiHeader->hide();
+    m_ndiList->hide();
+    m_ndiEmpty->hide();
+    connect(m_ndiList, &QListWidget::itemClicked, this, [this](QListWidgetItem* it) { finish(it->data(RoleUrl).toString()); });
+
     auto* sep = new QFrame;
     sep->setFrameShape(QFrame::HLine);
     sep->setFixedHeight(1);
@@ -211,6 +243,49 @@ SourcePopover::SourcePopover(QWidget* parent) : QWidget(parent, Qt::Popup | Qt::
         hide();
         emit moreOptionsRequested(u);
     });
+}
+
+SourcePopover::~SourcePopover() {
+    if (m_ndiListener) lp::NdiDiscovery::shared().removeListener(m_ndiListener);
+}
+
+void SourcePopover::startNdi() {
+    if (m_ndiListener || !lp::ndiAvailable()) return;
+    SettingsDialog::startNdiDiscovery();
+    QPointer<SourcePopover> self(this);
+    m_ndiListener = lp::NdiDiscovery::shared().addListener([self](const std::vector<lp::NdiSourceInfo>&) {
+        QMetaObject::invokeMethod(qApp, [self] { if (self) self->rebuildNdi(); }, Qt::QueuedConnection);
+    });
+}
+
+void SourcePopover::rebuildNdi() {
+    const bool avail = lp::ndiAvailable();
+    m_ndiHeader->setVisible(avail);
+    if (!avail) {
+        m_ndiList->hide();
+        m_ndiEmpty->hide();
+        return;
+    }
+    const auto list = lp::NdiDiscovery::shared().sources();
+    m_ndiList->clear();
+    for (const auto& src : list) {
+        const QString name = QString::fromStdString(src.name);
+        const QString u = QStringLiteral("ndi://") + name;
+        auto* it = new QListWidgetItem(m_ndiList);
+        it->setData(RoleUrl, u);
+        it->setData(RoleName, name);
+        it->setData(RoleDetail, src.urlAddress.empty() ? u : QString::fromStdString(src.urlAddress));
+        it->setData(RoleIcon, QStringLiteral("monitor"));
+        it->setData(RoleCurrent, !m_current.isEmpty() && u == m_current);
+        it->setData(Qt::AccessibleTextRole, name);
+        it->setToolTip(u);
+    }
+    const int n = m_ndiList->count();
+    m_ndiList->setVisible(n > 0);
+    m_ndiList->setFixedHeight(std::min(n, kMaxNdiRows) * kRowH + (n > 0 ? 2 : 0));
+    m_ndiEmpty->setVisible(n == 0);
+    m_ndiEmpty->setText(lp::NdiDiscovery::shared().searchingSeconds() < 5 ? tr("Searching\u2026") : tr("No NDI sources found."));
+    if (isVisible()) adjustSize();
 }
 
 void SourcePopover::setHistory(const QStringList& realUrls, const QString& currentUrl) {
@@ -277,6 +352,8 @@ void SourcePopover::reset(const QString& currentUrl) {
 }
 
 void SourcePopover::popupBelow(QWidget* anchor) {
+    startNdi();
+    rebuildNdi();
     int w = kPanelW + 2 * kShadow;
     QScreen* s = anchor->screen();
     const QRect g = s ? s->availableGeometry() : QRect(0, 0, 1920, 1080);

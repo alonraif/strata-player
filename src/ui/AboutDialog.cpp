@@ -10,6 +10,7 @@
 #include <QScreen>
 #include <QSysInfo>
 #include <QVBoxLayout>
+#include "core/NdiLib.h"
 #include "core/Player.h"
 #include "theme/Icons.h"
 #include "theme/Theme.h"
@@ -27,6 +28,10 @@ QString buildType() {
 QString platformString() {
     return QStringLiteral("%1 (%2, %3)").arg(QSysInfo::prettyProductName(), QSysInfo::kernelType(), QSysInfo::currentCpuArchitecture());
 }
+QString ndiLine() {
+    if (lp::ndiAvailable()) return QStringLiteral("NDI Runtime %1").arg(QString::fromStdString(lp::ndiVersion()));
+    return QString::fromStdString(lp::ndiStatus());
+}
 QString ffmpegFirstLine() { return QString::fromStdString(lp::ffmpegVersionInfo()).section('\n', 0, 0); }
 }
 
@@ -35,6 +40,7 @@ QString AboutDialog::diagnostics() {
     l << QStringLiteral("Strata Player %1 (%2 build)").arg(QApplication::applicationVersion(), buildType());
     l << QString::fromStdString(lp::ffmpegVersionInfo());
     l << QStringLiteral("Qt %1 (built with %2), platform plugin: %3").arg(QString::fromLatin1(qVersion()), QStringLiteral(QT_VERSION_STR), QGuiApplication::platformName());
+    l << QStringLiteral("NDI: %1").arg(QString::fromStdString(lp::ndiStatus()));
     l << QStringLiteral("OS: %1").arg(platformString());
     l << QStringLiteral("Compiler/ABI: %1").arg(QSysInfo::buildAbi());
     for (QScreen* s : QGuiApplication::screens())
@@ -103,6 +109,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent) {
     };
     row(tr("FFmpeg"), ffmpegFirstLine().remove(QStringLiteral("FFmpeg ")));
     row(tr("Qt"), tr("%1 (built with %2)").arg(QString::fromLatin1(qVersion()), QStringLiteral(QT_VERSION_STR)));
+    row(tr("NDI"), ndiLine());
     row(tr("Platform"), platformString());
     row(tr("Display"), QGuiApplication::platformName() + QStringLiteral(" · ") + (QGuiApplication::primaryScreen()
         ? QStringLiteral("%1x%2 @%3x").arg(QGuiApplication::primaryScreen()->geometry().width()).arg(QGuiApplication::primaryScreen()->geometry().height()).arg(QGuiApplication::primaryScreen()->devicePixelRatio()) : QString()));
@@ -126,10 +133,11 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent) {
     lg->setColumnStretch(0, 1);
     const std::pair<const char*, const char*> libs[] = {
         {"FFmpeg", "GPL v2+/v3 (as configured)"}, {"Qt 6", "LGPL v3"}, {"libsrt", "MPL 2.0"},
-        {"libebur128, nlohmann/json", "MIT"}, {"Inter, JetBrains Mono NL", "SIL OFL 1.1"}, {"Lucide icons", "ISC"}};
+        {"libebur128, nlohmann/json", "MIT"}, {"Inter, JetBrains Mono NL", "SIL OFL 1.1"}, {"Lucide icons", "ISC"},
+        {"NDI\u00ae Runtime (loaded at run time)", "NDI SDK licence"}};
     int lr = 0;
     for (const auto& [n, l] : libs) {
-        auto* a = new QLabel(QString::fromLatin1(n));
+        auto* a = new QLabel(QString::fromUtf8(n));
         auto* b = new QLabel(QString::fromLatin1(l));
         b->setProperty("role", "caption");
         lg->addWidget(a, lr, 0);
@@ -141,6 +149,10 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent) {
     note->setProperty("role", "caption");
     lg->setRowMinimumHeight(lr, 12);
     lg->addWidget(note, lr + 1, 0, 1, 2);
+    auto* tm = new QLabel(QString::fromUtf8(lp::kNdiTrademark));
+    tm->setWordWrap(true);
+    tm->setProperty("role", "caption");
+    lg->addWidget(tm, lr + 2, 0, 1, 2);
     root->addWidget(SectionHeader::wrap(tr("Open-source licences"), lic, QStringLiteral("about/licenses"), true));
 
     root->addStretch(1);

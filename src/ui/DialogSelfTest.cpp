@@ -17,6 +17,9 @@
 #include <QKeyEvent>
 #include <QLineEdit>
 #include "widgets/SourcePopover.h"
+#include <QComboBox>
+#include <QListWidget>
+#include "core/NdiLib.h"
 
 namespace {
 void pump(int ms) {
@@ -61,6 +64,20 @@ void runDialogSelfTest(MainWindow* w, const QString& dir) {
         QMetaObject::invokeMethod(&d, [&d] { d.setProtocol(streamurl::Proto::Custom); });
         save(&d, dir, "open-custom");
     }
+    {   // NDI page: discovered sources (or the "runtime missing" status) - waits up to 6 s for discovery
+        OpenSourceDialog d(w);
+        d.show();
+        d.setProtocol(streamurl::Proto::Ndi);
+        QElapsedTimer t;
+        t.start();
+        QComboBox* ndiCombo = nullptr;
+        for (auto* c : d.findChildren<QComboBox*>())
+            if (c->isEditable()) ndiCombo = c;
+        while (lp::ndiAvailable() && t.elapsed() < 6000 && (!ndiCombo || ndiCombo->count() == 0)) pump(100);
+        pump(1100); // status line timer
+        qInfo("selftest-dialogs: open-ndi: %d source(s), url %s", ndiCombo ? ndiCombo->count() : -1, qPrintable(d.url()));
+        save(&d, dir, "open-ndi");
+    }
     {
         auto* s = SettingsDialog::showSettings(w);
         const char* names[] = {"general", "playback", "recording", "audio", "overlays", "shortcuts"};
@@ -96,6 +113,13 @@ void runDialogSelfTest(MainWindow* w, const QString& dir) {
             QStringList opened;
             QObject::connect(pop, &SourcePopover::openRequested, pop, [&](const QString& u) { opened << u; });
             save(pop, dir, "source-popover");
+            if (lp::ndiAvailable() && pop->ndiList()) { // NDI section fills in from discovery
+                QElapsedTimer t;
+                t.start();
+                while (t.elapsed() < 6000 && pop->ndiList()->count() == 0) pump(100);
+                check(pop->ndiList()->count() > 0, "NDI sources listed");
+                save(pop, dir, "source-popover-ndi");
+            }
             check(pop->visibleRowCount() == 5, "rows (history + current)");
             type(pop->field(), "udp");
             pump(50);

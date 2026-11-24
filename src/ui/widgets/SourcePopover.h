@@ -6,6 +6,8 @@
 //           Typing filters the recent list (substring of the redacted URL). Esc closes.
 //   List:   one row per source: type icon, short name, muted location (folder for files, redacted URL for
 //           streams), a "Playing" tag on the current source. Click opens.
+//   NDI:    when the NDI runtime is available, "NDI sources on the network" lists what lp::NdiDiscovery
+//           finds (live); click opens ndi://<name>.
 //
 // Real URLs are kept in item data; only redacted text is ever painted.
 #include <QStringList>
@@ -20,6 +22,7 @@ class SourcePopover : public QWidget {
     Q_OBJECT
 public:
     explicit SourcePopover(QWidget* parent);
+    ~SourcePopover() override;
 
     void setHistory(const QStringList& realUrls, const QString& currentUrl);
     void reset(const QString& currentUrl);   // field = current source (selected), filter cleared
@@ -28,6 +31,7 @@ public:
     // test hooks
     QLineEdit* field() const { return m_edit; }
     QListWidget* list() const { return m_list; }
+    QListWidget* ndiList() const { return m_ndiList; }
     int visibleRowCount() const;
 
 signals:
@@ -49,6 +53,8 @@ private:
     QString fieldUrl() const;
     void finish(const QString& url);
     void updateListHeight();
+    void startNdi();
+    void rebuildNdi();
 
     QStringList m_history;
     QString m_current;
@@ -58,5 +64,9 @@ private:
     QPushButton* m_clearBtn = nullptr;
     QListWidget* m_list = nullptr;
     QLabel* m_noMatch = nullptr;
+    QLabel* m_ndiHeader = nullptr;
+    QLabel* m_ndiEmpty = nullptr;
+    QListWidget* m_ndiList = nullptr;
+    int m_ndiListener = 0;
     bool m_done = false;   // one open per popup: Enter + click can't both fire
 };

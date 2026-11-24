@@ -12,11 +12,14 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QNetworkInterface>
+#include <QPointer>
 #include <QPushButton>
+#include <QTimer>
 #include <QSettings>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include "SettingsDialog.h"
+#include "core/NdiLib.h"
 #include "theme/Icons.h"
 #include "theme/Theme.h"
 #include "widgets/IconButton.h"
@@ -38,7 +41,7 @@ const ProtoInfo kProtos[] = {
     {Proto::Rtmp, QT_TRANSLATE_NOOP("OpenSourceDialog", "RTMP"), "monitor-play", QT_TRANSLATE_NOOP("OpenSourceDialog", "Pull an RTMP stream: server, then application / stream key.")},
     {Proto::Hls, QT_TRANSLATE_NOOP("OpenSourceDialog", "HLS"), "list", QT_TRANSLATE_NOOP("OpenSourceDialog", "HTTP Live Streaming playlist. Port 443 uses https, 80 uses http.")},
     {Proto::Rtsp, QT_TRANSLATE_NOOP("OpenSourceDialog", "RTSP"), "file-video-camera", QT_TRANSLATE_NOOP("OpenSourceDialog", "Camera or media server over RTSP.")},
-    {Proto::Ndi, QT_TRANSLATE_NOOP("OpenSourceDialog", "NDI"), "monitor", QT_TRANSLATE_NOOP("OpenSourceDialog", "Requires the NDI Runtime. Use the source name shown in NDI Studio Monitor, e.g. MACHINE (Source).")},
+    {Proto::Ndi, QT_TRANSLATE_NOOP("OpenSourceDialog", "NDI"), "monitor", QT_TRANSLATE_NOOP("OpenSourceDialog", "NDI® source on the network. Pick a discovered source or type its name as MACHINE (Source).")},
     {Proto::Custom, QT_TRANSLATE_NOOP("OpenSourceDialog", "Custom URL"), "link", QT_TRANSLATE_NOOP("OpenSourceDialog", "Any file path or URL FFmpeg can read. Paste it in the field above.")},
 };
 const ProtoInfo& info(Proto p) {
@@ -215,7 +218,41 @@ OpenSourceDialog::OpenSourceDialog(QWidget* parent, const QString& initialUrl) :
     m_rLatency = makeRow(tr("Latency"), latHost);
     m_rPass = makeRow(tr("Passphrase"), passHost);
     m_rIface = makeRow(tr("Interface"), m_iface);
-    for (FieldRow* r : {&m_rHost, &m_rPort, &m_rPath, &m_rLatency, &m_rPass, &m_rIface}) dl->addWidget(r->box);
+    // NDI: editable source combo (discovered sources) + refresh + status line
+    auto* ndiHost = new QWidget;
+    auto* nv = new QVBoxLayout(ndiHost);
+    nv->setContentsMargins(0, 0, 0, 0);
+    nv->setSpacing(Theme::s1);
+    auto* nh = new QHBoxLayout;
+    nh->setContentsMargins(0, 0, 0, 0);
+    nh->setSpacing(Theme::s1);
+    m_ndiSource = new QComboBox;
+    m_ndiSource->setEditable(true);
+    m_ndiSource->setInsertPolicy(QComboBox::NoInsert);
+    m_ndiSource->setMinimumHeight(Theme::controlHeight);
+    m_ndiSource->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_ndiSource->setAccessibleName(tr("NDI source name"));
+    m_ndiSource->lineEdit()->setPlaceholderText(tr("MACHINE (Source name)"));
+    auto* ndiRefresh = new IconButton(QStringLiteral("refresh-cw"), tr("Search the network for NDI sources again"), this);
+    nh->addWidget(m_ndiSource, 1);
+    nh->addWidget(ndiRefresh);
+    nv->addLayout(nh);
+    m_ndiStatus = new QLabel;
+    m_ndiStatus->setProperty("role", "caption");
+    m_ndiStatus->setWordWrap(true);
+    m_ndiStatus->setTextFormat(Qt::RichText);
+    m_ndiStatus->setOpenExternalLinks(true);
+    m_ndiStatus->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    nv->addWidget(m_ndiStatus);
+    m_rNdi = makeRow(tr("Source name"), ndiHost);
+    m_ndiSource->setMinimumHeight(Theme::controlHeight);
+    connect(ndiRefresh, &QToolButton::clicked, this, [this] {
+        if (!lp::ndiAvailable()) return;
+        startNdi();
+        lp::NdiDiscovery::shared().refresh();
+        ndiSourcesChanged();
+    });
+    for (FieldRow* r : {&m_rHost, &m_rNdi, &m_rPort, &m_rPath, &m_rLatency, &m_rPass, &m_rIface}) dl->addWidget(r->box);
     dl->addStretch(1);
     m_details->setMinimumHeight(4 * (Theme::controlHeight + Theme::s2) + Theme::s3);
     ml->addWidget(m_details, 1);
@@ -294,6 +331,8 @@ OpenSourceDialog::OpenSourceDialog(QWidget* parent, const QString& initialUrl) :
     touch(m_host, &m_rHost); touch(m_port, &m_rPort); touch(m_path, &m_rPath);
     touch(m_latency, &m_rLatency); touch(m_pass, &m_rPass);
     connect(m_iface, &QComboBox::currentIndexChanged, this, [this] { if (m_updating) return; rebuildUrl(); revalidate(); });
+    touch(m_ndiSource->lineEdit(), &m_rNdi);
+    connect(m_ndiSource, &QComboBox::activated, this, [this](int) { m_rNdi.touched = true; if (m_updating) return; rebuildUrl(); revalidate(); });
     connect(m_url, &QLineEdit::textEdited, this, &OpenSourceDialog::urlEdited);
     connect(m_paste, &QToolButton::clicked, this, [this] {
         const QString t = QApplication::clipboard()->text().trimmed();
@@ -330,6 +369,73 @@ OpenSourceDialog::OpenSourceDialog(QWidget* parent, const QString& initialUrl) :
     (m_proto == Proto::Custom ? m_url : m_host)->setFocus();
 }
 
+OpenSourceDialog::~OpenSourceDialog() {
+    if (m_ndiListener) lp::NdiDiscovery::shared().removeListener(m_ndiListener);
+}
+
+// ---- NDI ------------------------------------------------------------------------------------------
+
+void OpenSourceDialog::startNdi() {
+    if (!m_ndiTimer) {
+        m_ndiTimer = new QTimer(this);
+        m_ndiTimer->setInterval(1000);
+        connect(m_ndiTimer, &QTimer::timeout, this, &OpenSourceDialog::updateNdiStatus);
+    }
+    if (lp::ndiAvailable() && !m_ndiListener) {
+        SettingsDialog::startNdiDiscovery();
+        // discovery thread -> GUI thread
+        QPointer<OpenSourceDialog> self(this);
+        m_ndiListener = lp::NdiDiscovery::shared().addListener([self](const std::vector<lp::NdiSourceInfo>&) {
+            QMetaObject::invokeMethod(qApp, [self] { if (self) self->ndiSourcesChanged(); }, Qt::QueuedConnection);
+        });
+        ndiSourcesChanged();
+    }
+    if (lp::ndiAvailable()) m_ndiTimer->start();
+    updateNdiStatus();
+}
+
+void OpenSourceDialog::ndiSourcesChanged() {
+    const auto list = lp::NdiDiscovery::shared().sources();
+    const QString text = m_ndiSource->currentText();
+    {
+        QSignalBlocker b(m_ndiSource);
+        const bool was = m_updating;
+        m_updating = true;
+        m_ndiSource->clear();
+        for (const auto& s : list) {
+            const QString name = QString::fromStdString(s.name);
+            m_ndiSource->addItem(Icons::get(QStringLiteral("monitor")), name, name);
+            m_ndiSource->setItemData(m_ndiSource->count() - 1, QString::fromStdString(s.urlAddress), Qt::ToolTipRole);
+        }
+        m_ndiSource->setEditText(text);
+        m_updating = was;
+    }
+    // nothing typed yet: offer the first discovered source
+    if (text.isEmpty() && !list.empty() && m_proto == Proto::Ndi && !m_rNdi.touched) {
+        m_ndiSource->setCurrentIndex(0);
+        rebuildUrl();
+        revalidate();
+    }
+    updateNdiStatus();
+}
+
+void OpenSourceDialog::updateNdiStatus() {
+    if (!m_ndiStatus) return;
+    QString t;
+    if (!lp::ndiAvailable()) {
+        t = tr("%1. <a href=\"%2\">Get NDI Tools / Runtime</a>")
+                .arg(QString::fromStdString(lp::ndiStatus()).toHtmlEscaped(), QString::fromLatin1(lp::kNdiToolsUrl));
+        if (m_ndiTimer) m_ndiTimer->stop();
+    } else {
+        auto& d = lp::NdiDiscovery::shared();
+        const int n = (int)d.sources().size();
+        if (n > 0) t = tr("%n NDI source(s) on the network", nullptr, n);
+        else if (d.searchingSeconds() < 5) t = tr("Searching\u2026");
+        else t = tr("No NDI sources found yet. Sources on other subnets need extra IPs or a discovery server (Settings \u203a General).");
+    }
+    m_ndiStatus->setText(t);
+}
+
 void OpenSourceDialog::applyChipStyle() {
     const auto& t = Theme::tok();
     setStyleSheet(QStringLiteral(
@@ -342,7 +448,7 @@ void OpenSourceDialog::applyChipStyle() {
 streamurl::Fields OpenSourceDialog::fields() const {
     streamurl::Fields f;
     f.proto = m_proto;
-    f.host = m_host->text();
+    f.host = m_proto == Proto::Ndi ? m_ndiSource->currentText() : m_host->text();
     f.port = m_port->text();
     f.path = m_path->text();
     f.latencyMs = m_latency->text();
@@ -358,6 +464,7 @@ void OpenSourceDialog::applyFields(const streamurl::Fields& f) {
     if (auto* b = m_protoGroup->button(int(f.proto))) b->setChecked(true);
     if (f.proto != Proto::Custom) {
         m_host->setText(f.host);
+        if (f.proto == Proto::Ndi) m_ndiSource->setEditText(f.host);
         m_port->setText(f.port);
         m_path->setText(f.path);
         m_latency->setText(f.latencyMs);
@@ -379,10 +486,11 @@ void OpenSourceDialog::selectProtocol(Proto p, bool defaults) {
     if (defaults && p != Proto::Custom) {
         m_updating = true;
         m_host->setText(streamurl::defaultHost(p));
+        if (p == Proto::Ndi && m_ndiSource->currentText().isEmpty() && m_ndiSource->count() > 0) m_ndiSource->setCurrentIndex(0);
         m_port->setText(streamurl::defaultPort(p));
         m_path->clear();
         m_updating = false;
-        for (FieldRow* r : {&m_rHost, &m_rPort, &m_rPath, &m_rLatency, &m_rPass}) r->touched = false;
+        for (FieldRow* r : {&m_rHost, &m_rNdi, &m_rPort, &m_rPath, &m_rLatency, &m_rPass}) r->touched = false;
     }
     updateVisibility();
     if (p != Proto::Custom) rebuildUrl();
@@ -395,14 +503,16 @@ void OpenSourceDialog::setProtocol(Proto p) { selectProtocol(p, true); }
 
 void OpenSourceDialog::setFields(const streamurl::Fields& f) {
     applyFields(f);
-    for (FieldRow* r : {&m_rHost, &m_rPort, &m_rPath, &m_rLatency, &m_rPass}) r->touched = true;
+    for (FieldRow* r : {&m_rHost, &m_rNdi, &m_rPort, &m_rPath, &m_rLatency, &m_rPass}) r->touched = true;
     rebuildUrl();
     revalidate();
 }
 
 void OpenSourceDialog::updateVisibility() {
     const Proto p = m_proto;
-    m_rHost.box->setVisible(streamurl::usesHost(p));
+    m_rHost.box->setVisible(streamurl::usesHost(p) && p != Proto::Ndi);
+    m_rNdi.box->setVisible(p == Proto::Ndi);
+    if (p == Proto::Ndi) startNdi();
     m_rPort.box->setVisible(streamurl::usesPort(p));
     m_rPath.box->setVisible(streamurl::usesPath(p));
     m_rLatency.box->setVisible(streamurl::usesLatency(p));
@@ -466,7 +576,8 @@ void OpenSourceDialog::revalidate() {
         r.err->setVisible(showErr);
         if (e->property("invalid").toBool() != showErr) { e->setProperty("invalid", showErr); Theme::repolish(e); }
     };
-    show(m_rHost, m_host, v.host); show(m_rPort, m_port, v.port); show(m_rPath, m_path, v.path);
+    show(m_rHost, m_host, v.host); show(m_rNdi, m_ndiSource->lineEdit(), v.host);
+    show(m_rPort, m_port, v.port); show(m_rPath, m_path, v.path);
     show(m_rLatency, m_latency, v.latency); show(m_rPass, m_pass, v.pass);
     if (m_proto == Proto::Custom) {
         const bool bad = !v.custom.ok() && m_urlTouched;

@@ -35,6 +35,8 @@ public:
     static void setHwaccel(bool on);
     static double prerollSeconds();
     static double openTimeout();
+    static QString ndiExtraIps();        // "settings/ndiExtraIps": comma separated, applied to NDI discovery
+    static bool startNdiDiscovery();     // start the shared lp::NdiDiscovery with these settings (false: NDI unavailable)
     static bool smoothScaling();
     static int remoteMaxFps();           // "settings/remoteMaxFps" (default 15): displayed fps cap in remote-display mode
     static int deinterlace();            // -1 auto, 0 off, 1 always

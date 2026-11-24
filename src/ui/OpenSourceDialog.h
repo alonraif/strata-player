@@ -25,6 +25,7 @@ class OpenSourceDialog : public QDialog {
     Q_OBJECT
 public:
     explicit OpenSourceDialog(QWidget* parent = nullptr, const QString& initialUrl = {});
+    ~OpenSourceDialog() override;
     lp::OpenOptions options() const;
     QString url() const;
     // Self-test hooks: select a protocol / fill fields programmatically.
@@ -57,11 +58,20 @@ private:
     void refreshSide();
     void toggleFavourite(const QString& url);
     void applyChipStyle();
+    // NDI page: source combo filled live from lp::NdiDiscovery::shared()
+    void startNdi();
+    void ndiSourcesChanged();
+    void updateNdiStatus();
 
     QButtonGroup* m_protoGroup = nullptr;
     QList<QToolButton*> m_protoBtns;
     QLineEdit *m_host, *m_port, *m_path, *m_latency, *m_pass, *m_url;
     QComboBox* m_iface;
+    QComboBox* m_ndiSource = nullptr;      // editable; replaces the host field for NDI
+    QLabel* m_ndiStatus = nullptr;
+    FieldRow m_rNdi;
+    int m_ndiListener = 0;
+    class QTimer* m_ndiTimer = nullptr;
     FieldRow m_rHost, m_rPort, m_rPath, m_rLatency, m_rPass, m_rIface;
     QLabel *m_hint, *m_detected, *m_sideEmpty;
     IconButton *m_copy, *m_fav, *m_paste;

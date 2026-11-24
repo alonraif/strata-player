@@ -16,7 +16,7 @@ param(
   [string]$VcpkgRoot = $env:VCPKG_ROOT,
   [string]$BuildDir = "build-win",
   [switch]$SkipTests,
-  [string]$NdiSdkDir = "",
+  [string]$NdiSdkDir = $env:LP_NDI_SDK_DIR,   # CI: set when the NDI SDK was installed
   [string]$VcRedist = ""
 )
 $ErrorActionPreference = "Stop"

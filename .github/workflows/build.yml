@@ -46,6 +46,13 @@ jobs:
           security import cert.p12 -k build.keychain -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
           rm cert.p12
+      - name: Install NDI SDK (NDI_SDK_ACCEPT=1, see the Linux jobs)
+        if: vars.NDI_SDK_ACCEPT == '1'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/ndi.pkg" https://downloads.ndi.tv/SDK/NDI_SDK_Mac/Install_NDI_SDK_v6_Apple.pkg
+          sudo installer -pkg "$RUNNER_TEMP/ndi.pkg" -target /
+          test -f "/Library/NDI SDK for Apple/include/Processing.NDI.Lib.h"
+          echo "LP_NDI_SDK_DIR=/Library/NDI SDK for Apple" >> "$GITHUB_ENV"
       - name: Build, test, package
         env:
           APPLE_DEV_ID: ${{ secrets.APPLE_DEV_ID }}
@@ -75,6 +82,16 @@ jobs:
       UBUNTU: ${{ matrix.ubuntu }}
     steps:
       - uses: actions/checkout@v4
+      # NDI SDK: only when the repository variable NDI_SDK_ACCEPT is 1, which records that the repository owner
+      # accepted the NDI SDK license (https://ndi.video/for-developers/ndi-sdk/). Without it the build has no NDI.
+      - name: Fetch NDI SDK (NDI_SDK_ACCEPT=1)
+        if: vars.NDI_SDK_ACCEPT == '1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ndi" && cd "$RUNNER_TEMP/ndi"
+          curl -fsSL https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz | tar xz
+          echo y | PAGER=cat sh Install_NDI_SDK_v6_Linux.sh > /dev/null
+          test -f "NDI SDK for Linux/include/Processing.NDI.Lib.h"
+          echo "LP_NDI_SDK_HOST=$RUNNER_TEMP/ndi/NDI SDK for Linux" >> "$GITHUB_ENV"
       - name: Build, test, package (container)
         run: packaging/linux/build-deb.sh
       - name: Install in a fresh container and smoke test
@@ -109,6 +126,16 @@ jobs:
           load: true
           cache-from: type=gha,scope=rocky9
           cache-to: type=gha,scope=rocky9,mode=max
+      # NDI SDK: only when the repository variable NDI_SDK_ACCEPT is 1, which records that the repository owner
+      # accepted the NDI SDK license (https://ndi.video/for-developers/ndi-sdk/). Without it the build has no NDI.
+      - name: Fetch NDI SDK (NDI_SDK_ACCEPT=1)
+        if: vars.NDI_SDK_ACCEPT == '1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ndi" && cd "$RUNNER_TEMP/ndi"
+          curl -fsSL https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz | tar xz
+          echo y | PAGER=cat sh Install_NDI_SDK_v6_Linux.sh > /dev/null
+          test -f "NDI SDK for Linux/include/Processing.NDI.Lib.h"
+          echo "LP_NDI_SDK_HOST=$RUNNER_TEMP/ndi/NDI SDK for Linux" >> "$GITHUB_ENV"
       - name: Build, test, package (container)
         run: packaging/linux/build-rpm.sh
       - name: Install in a fresh container and smoke test
@@ -156,6 +183,16 @@ jobs:
         run: |
           [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\sign.pfx", [Convert]::FromBase64String($env:LP_SIGN_PFX_BASE64))
           "LP_SIGN_PFX=$env:RUNNER_TEMP\sign.pfx" | Out-File -Append $env:GITHUB_ENV
+      - name: Install NDI SDK (NDI_SDK_ACCEPT=1, see the Linux jobs)
+        if: vars.NDI_SDK_ACCEPT == '1'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://downloads.ndi.tv/SDK/NDI_SDK/NDI%206%20SDK.exe" -OutFile "$env:RUNNER_TEMP\ndi-sdk.exe"
+          Start-Process "$env:RUNNER_TEMP\ndi-sdk.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait
+          $d = Get-ChildItem "C:\Program Files\NDI" -Directory | Where-Object { Test-Path "$($_.FullName)\Include\Processing.NDI.Lib.h" } | Select-Object -First 1
+          if (-not $d) { throw "NDI SDK not found after install" }
+          "LP_NDI_SDK_DIR=$($d.FullName)" | Out-File -Append $env:GITHUB_ENV
+          "NDI_RUNTIME_DIR_V6=$($d.FullName)\Bin\x64" | Out-File -Append $env:GITHUB_ENV
       - name: Build, test, package
         shell: pwsh
         env:

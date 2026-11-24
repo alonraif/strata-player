@@ -17,7 +17,12 @@ EXTRA=()
 case "$FMT" in
   rpm) [ -d /opt/ffmpeg/lib ] && EXTRA+=(-DLP_BUNDLE_FFMPEG_DIR=/opt/ffmpeg) ;;
 esac
-[ -n "${LP_NDI_SDK_DIR:-}" ] && EXTRA+=(-DLP_NDI_SDK_DIR="$LP_NDI_SDK_DIR")
+if [ -n "${LP_NDI_SDK_DIR:-}" ]; then
+  EXTRA+=(-DLP_NDI_SDK_DIR="$LP_NDI_SDK_DIR")
+  # let the NDI tests load the SDK's own libndi (the package does not bundle it)
+  NDI_LIB="$LP_NDI_SDK_DIR/lib/$(uname -m)-linux-gnu"
+  [ -z "${NDI_RUNTIME_DIR_V6:-}" ] && [ -d "$NDI_LIB" ] && export NDI_RUNTIME_DIR_V6="$NDI_LIB"
+fi
 
 cmake -S . -B "$BLD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLP_BUILD_GUI=ON -DLP_BUILD_TESTS=ON "${EXTRA[@]}"
 cmake --build "$BLD" -j"$JOBS"

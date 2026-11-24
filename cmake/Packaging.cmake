@@ -131,7 +131,8 @@ if(UNIX AND NOT APPLE)
   set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)            # needs dpkg-dev in the builder
   # Shared library dependencies (Qt, FFmpeg, libebur128) come from dpkg-shlibdeps with the builder's package names;
   # only packages that are loaded at run time without being linked are listed here.
-  set(_deb_deps "qt6-qpa-plugins")
+  # xauth: needed on the server for `ssh -X` (X11 forwarding); libxcb-cursor0: Qt's xcb platform plugin loads it at run time.
+  set(_deb_deps "qt6-qpa-plugins, xauth, libxcb-cursor0")
   if(LP_DEB_DEPENDS_EXTRA)
     string(APPEND _deb_deps ", ${LP_DEB_DEPENDS_EXTRA}")
   endif()
@@ -153,7 +154,10 @@ if(UNIX AND NOT APPLE)
   # Renamed from liveu-player: dnf upgrades the old package to this one.
   set(CPACK_RPM_PACKAGE_OBSOLETES "liveu-player")
   set(CPACK_RPM_PACKAGE_PROVIDES "liveu-player = ${PROJECT_VERSION}")
-  set(CPACK_RPM_PACKAGE_REQUIRES "qt6-qtbase, qt6-qtbase-gui, qt6-qtmultimedia, qt6-qtsvg")
+  # xorg-x11-xauth / xcb-util-cursor: `ssh -X` forwarding and Qt's xcb plugin (dlopened, so not auto-detected).
+  # The xcb plugin's own libs (libxkbcommon-x11, xcb-util-wm/image/keysyms/renderutil) are linked by the plugin and
+  # arrive through qt6-qtbase-gui's dependencies; if the Rocky SSH test shows one missing, add it here.
+  set(CPACK_RPM_PACKAGE_REQUIRES "qt6-qtbase, qt6-qtbase-gui, qt6-qtmultimedia, qt6-qtsvg, xorg-x11-xauth, xcb-util-cursor")
   # Do not require/provide the bundled libraries (they are private to /opt/strata-player/lib)
   set(CPACK_RPM_SPEC_MORE_DEFINE "%global __requires_exclude ^(libav(codec|format|util|filter|device)|libsw(scale|resample)|libpostproc|librist|libebur128)[.]so.*\n%global __provides_exclude_from ^/opt/strata-player/lib/.*\n%global _build_id_links none\n%global debug_package %{nil}\n%global __strip /bin/true\n%global __brp_check_rpaths %{nil}")
   set(CPACK_RPM_PACKAGE_DEBUG OFF)

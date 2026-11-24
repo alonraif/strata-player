@@ -33,7 +33,7 @@ file(GLOB LP_UI_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/unit/ui_*
 if(LP_UI_TEST_SRC AND LP_BUILD_GUI)
   find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
   add_executable(lp_ui_tests ${LP_UI_TEST_SRC}
-    ${CMAKE_SOURCE_DIR}/src/ui/theme/Format.cpp ${CMAKE_SOURCE_DIR}/src/ui/StreamUrl.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui/theme/Format.cpp ${CMAKE_SOURCE_DIR}/src/ui/StreamUrl.cpp ${CMAKE_SOURCE_DIR}/src/ui/RemoteDisplay.cpp
     ${CMAKE_SOURCE_DIR}/src/ui/theme/Theme.cpp ${CMAKE_SOURCE_DIR}/src/ui/theme/Theme.h)
   set_target_properties(lp_ui_tests PROPERTIES AUTOMOC ON)
   target_include_directories(lp_ui_tests PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/ui)

@@ -23,7 +23,10 @@ public:
 #include <QScreen>
 #include <QDockWidget>
 #include <functional>
+#include <cstdio>
 #include "MainWindow.h"
+#include "RemoteDisplay.h"
+#include "VideoWidget.h"
 #include "DialogSelfTest.h"
 #include "MultiviewWindow.h"
 #include "theme/Theme.h"
@@ -31,6 +34,24 @@ public:
 #include <QSettings>
 
 int main(int argc, char** argv) {
+#ifdef Q_OS_LINUX
+    if (remotedisplay::noDisplay(qEnvironmentVariable("QT_QPA_PLATFORM"), qEnvironmentVariable("DISPLAY"),
+                                 qEnvironmentVariable("WAYLAND_DISPLAY"), true)) {
+        fprintf(stderr, "No display. To see the player over SSH connect with ssh -X (or -Y); the server needs "
+                        "'X11Forwarding yes' in sshd_config and xauth installed; on macOS install XQuartz. "
+                        "For headless analysis use strata-cli.\n");
+        return 1;
+    }
+#endif
+    // Over SSH X11 forwarding (or LP_REMOTE_DISPLAY=1): software video view, throttled display.
+    if (remotedisplay::detectFromEnvironment()) {
+        remotedisplay::setActive(true);
+        VideoWidget::setRasterOnly(true);
+#ifdef Q_OS_LINUX
+        if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "xcb");
+        qputenv("QT_X11_NO_MITSHM", "1");
+#endif
+    }
     QSurfaceFormat fmt = QSurfaceFormat::defaultFormat();
     fmt.setSwapInterval(1);
     QSurfaceFormat::setDefaultFormat(fmt);

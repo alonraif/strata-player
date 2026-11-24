@@ -3,6 +3,8 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QSpinBox>
+#include <algorithm>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -26,6 +28,7 @@ bool SettingsDialog::hwaccel() { return QSettings().value("settings/hwaccel", tr
 void SettingsDialog::setHwaccel(bool on) { QSettings().setValue("settings/hwaccel", on); }
 double SettingsDialog::prerollSeconds() { return QSettings().value("settings/preroll", 60.0).toDouble(); }
 double SettingsDialog::openTimeout() { return QSettings().value("settings/openTimeout", 10.0).toDouble(); }
+int SettingsDialog::remoteMaxFps() { return std::clamp(QSettings().value("settings/remoteMaxFps", 15).toInt(), 1, 60); }
 bool SettingsDialog::smoothScaling() { return QSettings().value("settings/smooth", true).toBool(); }
 int SettingsDialog::deinterlace() { return QSettings().value("settings/deinterlace", -1).toInt(); }
 void SettingsDialog::setDeinterlace(int mode) { QSettings().setValue("settings/deinterlace", mode); }
@@ -277,13 +280,17 @@ QWidget* SettingsDialog::buildPage(int pageIdx) {
         de->addItem(tr("Always"), 1);
         de->setFixedWidth(240);
         group->addRow(tr("Deinterlace by default"), tr("Used when a source is opened without choosing in Open stream. Switch live from the Playback menu."), de);
+        auto* rf = new QSpinBox;
+        rf->setRange(1, 60); rf->setSuffix(tr(" fps")); rf->setFixedWidth(96);
+        group->addRow(tr("Remote display max fps"), tr("When the window is shown over SSH / X11 forwarding, the picture is limited to this many frames per second and to the window size. Meters and analysis still see every frame."), rf);
         addReload([=] {
-            QSignalBlocker b1(hw), b2(sm), b3(de);
-            hw->setChecked(hwaccel()); sm->setChecked(smoothScaling());
+            QSignalBlocker b1(hw), b2(sm), b3(de), b4(rf);
+            hw->setChecked(hwaccel()); sm->setChecked(smoothScaling()); rf->setValue(remoteMaxFps());
             de->setCurrentIndex(std::max(0, de->findData(deinterlace())));
         });
         connect(hw, &QCheckBox::toggled, this, [this, n](bool v) { if (m_loading) return; setHwaccel(v); emit n->changed(); });
         connect(sm, &QCheckBox::toggled, this, [this, n](bool v) { if (m_loading) return; QSettings().setValue("settings/smooth", v); emit n->changed(); });
+        connect(rf, &QSpinBox::valueChanged, this, [this, n](int v) { if (m_loading) return; QSettings().setValue("settings/remoteMaxFps", v); emit n->changed(); });
         connect(de, &QComboBox::activated, this, [this, n, de](int) {
             if (m_loading) return;
             const int m = de->currentData().toInt();

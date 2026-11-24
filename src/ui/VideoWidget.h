@@ -52,7 +52,9 @@ public:
     QString scteStateText() const;
 
     // --- used by the child views
-    static bool glAvailable();                 // probes once per process
+    // Force the QPainter view (no GL), e.g. over X11 forwarding. Call before the first VideoWidget exists.
+    static void setRasterOnly(bool on);
+    static bool glAvailable();                // probes once per process
     QRectF videoRect(const QSizeF& area) const; // letterboxed display rect (applies SAR)
     void paintBackgroundRaster(QPainter& p, const QRectF& area);
     void paintOverlays(QPainter& p, const QRectF& area);

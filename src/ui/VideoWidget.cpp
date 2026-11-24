@@ -335,7 +335,11 @@ private:
 
 // ------------------------------------------------------------------ VideoWidget
 
+static bool g_rasterOnly = false;
+void VideoWidget::setRasterOnly(bool on) { g_rasterOnly = on; }
+
 bool VideoWidget::glAvailable() {
+    if (g_rasterOnly) return false;
     static int cached = -1;
     if (cached >= 0) return cached == 1;
     cached = 0;

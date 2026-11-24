@@ -62,6 +62,8 @@
 #include "TimelineWidget.h"
 #include "TsAnalyzerView.h"
 #include "VideoWidget.h"
+#include "RemoteDisplay.h"
+#include <QDateTime>
 #include "WorkspaceManager.h"
 #include "theme/Format.h"
 #include "theme/Icons.h"
@@ -359,6 +361,29 @@ void MainWindow::buildUi() {
     connect(m_msgTimer, &QTimer::timeout, this, [this] { m_health->setMessage(m_formatLine); });
 
     m_dropOverlay = new DropOverlay(this);
+    setupRemoteDisplay();
+}
+
+// Remote display (ssh -X): "Remote display" chip, display fps cap, decoder output capped to the video width.
+void MainWindow::setupRemoteDisplay() {
+    m_remote = remotedisplay::active();
+    if (!m_remote) return;
+    auto* chip = new Chip(tr("Remote display"), Chip::Kind::Info);
+    chip->setIconName(QStringLiteral("radio"));
+    chip->setToolTip(tr("This window is shown over a remote display (SSH / X11 forwarding).\n"
+                        "To keep it responsive the picture is limited to the window size and a maximum frame rate "
+                        "(Settings > Playback > Remote display max fps). Audio meters and analysis are not affected.\n"
+                        "Set LP_REMOTE_DISPLAY=0 to turn this off."));
+    statusBar()->addPermanentWidget(chip);
+    auto* t = new QTimer(this);   // follows docks / window resizes
+    t->setInterval(700);
+    connect(t, &QTimer::timeout, this, [this] {
+        const int w = remotedisplay::outputWidthFor(int(m_video->width() * devicePixelRatioF()));
+        if (w == m_remoteW) return;
+        m_remoteW = w;
+        if (m_bridge->isOpen()) m_bridge->player().setMaxOutputWidth(w);
+    });
+    t->start();
 }
 
 void MainWindow::buildDocks() {
@@ -983,6 +1008,10 @@ void MainWindow::openSource(const QString& urlIn, const lp::OpenOptions* optsIn)
         o.deinterlace = SettingsDialog::deinterlace();
     }
     o.url = url.toStdString();
+    if (m_remote) {
+        m_remoteW = remotedisplay::outputWidthFor(int(m_video->width() * devicePixelRatioF()));
+        o.maxOutputWidth = m_remoteW;
+    }
     // Fresh session: clear every view.
     m_video->clear();
     m_inspector->clear();
@@ -1263,7 +1292,15 @@ void MainWindow::onInfo(const lp::MediaInfo& info) {
 
 void MainWindow::onFrame(std::shared_ptr<const lp::VideoFrame> f) {
     if (m_video->frame() == nullptr && !f->timecode.empty()) m_hud->setTimecode(QString::fromStdString(f->timecode));
-    m_video->setFrame(f);
+    // Remote display: drop excess frames at the UI (scopes / graphs below still get every one).
+    bool show = true;
+    if (m_remote) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const int minGap = 1000 / std::max(1, SettingsDialog::remoteMaxFps()) - 2;
+        if (m_video->frame() != nullptr && now - m_remoteLastMs < minGap) show = false;
+        else m_remoteLastMs = now;
+    }
+    if (show) m_video->setFrame(f);
     if (m_dScopes->isVisible()) m_scopes->updateFrame(f);
     m_graphs->addVideoFrameInfo(f->pts, f->pictType, f->packetSize);
 }

@@ -88,7 +88,7 @@ docker run -d --name "$SRV" --network "$NET" --hostname server $PLAT -e PUBKEY="
   touch /tmp/ready
   exec /usr/sbin/sshd -D -e
 ' >/dev/null
-wait_for "$SRV" /tmp/ready 300 || { docker logs "$SRV" 2>&1 | tail -40; fail "server did not become ready"; }
+wait_for "$SRV" /tmp/ready 900 || { docker logs "$SRV" 2>&1 | tail -40; fail "server did not become ready"; }
 docker cp "$OUT/ssh-x11-sample.ts" "$SRV:/media/sample.ts"
 docker exec "$SRV" chmod 644 /media/sample.ts
 rm -f "$OUT/ssh-x11-sample.ts"

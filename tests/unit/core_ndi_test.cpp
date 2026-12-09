@@ -223,7 +223,8 @@ TEST(CoreNdi, DiscoverPlayRecordPauseStallClose) {
     EXPECT_LE(c.frames(), atPause + 1);
     p.setPaused(false);
     EXPECT_EQ(p.state(), lp::PlayerState::Playing);
-    std::this_thread::sleep_for(1s);
+    // frames resume (bounded wait: slow CI VMs deliver well under the nominal rate)
+    for (int i = 0; i < 100 && c.frames() <= atPause + 15; ++i) std::this_thread::sleep_for(50ms);
     EXPECT_GT(c.frames(), atPause + 15);
 
     // sender goes away: Buffering + "input lost", comes back: "reconnected" + Playing
@@ -306,10 +307,15 @@ TEST(CoreNdi, FieldSourceIsStable) {
         before = c.infoCount;
         framesBefore = c.videoFrames;
     }
-    std::this_thread::sleep_for(2s);
+    // keep receiving until 30 frames (1 s at 29.97 fps) arrived, up to 6 s on slow CI VMs
+    for (int i = 0; i < 120; ++i) {
+        std::this_thread::sleep_for(50ms);
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (i >= 40 && c.videoFrames - framesBefore > 30u) break;   // and at least 2 s
+    }
     std::lock_guard<std::mutex> lk(c.mu);
     EXPECT_LE(c.infoCount - before, 1u) << "MediaInfo re-sent while the source did not change";
-    EXPECT_GT(c.videoFrames - framesBefore, 25u);   // 2 s of 29.97 fps, with slack for slow CI VMs
+    EXPECT_GT(c.videoFrames - framesBefore, 30u);
     ASSERT_TRUE(c.last);
     EXPECT_EQ(c.last->codedHeight, 1080);
     EXPECT_TRUE(c.last->interlaced);

@@ -83,8 +83,8 @@ docker run -d --name "$SRV" --network "$NET" --hostname server $PLAT -e PUBKEY="
   echo "$PUBKEY" > /home/tester/.ssh/authorized_keys
   chown tester:tester /home/tester/.ssh/authorized_keys; chmod 600 /home/tester/.ssh/authorized_keys
   mkdir -p /media
-  sed -i '/^#\?X11Forwarding/d' /etc/ssh/sshd_config
-  sed -i '1i X11Forwarding yes' /etc/ssh/sshd_config    # first match wins, ahead of any Include
+  sed -i "/^#\?X11Forwarding/d" /etc/ssh/sshd_config
+  sed -i "1i X11Forwarding yes" /etc/ssh/sshd_config    # first match wins, ahead of any Include
   touch /tmp/ready
   exec /usr/sbin/sshd -D -e
 ' >/dev/null
